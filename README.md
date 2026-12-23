@@ -16,6 +16,30 @@ Roadview analyzes sampled frames from recorded two-wheeler videos and provides p
 
 Only flagged bikes are saved as incidents. No incident does not prove that a frame is violation-free.
 
+## Process Flow
+
+```mermaid
+%%{init: {"look":"handDrawn","theme":"base","themeVariables":{"background":"#f1e7d4","primaryColor":"#fffaf0","primaryTextColor":"#2f2c27","primaryBorderColor":"#6b6256","lineColor":"#625a4e","secondaryColor":"#e9dcc6","tertiaryColor":"#efe5d2","fontFamily":"Trebuchet MS, Comic Sans MS, cursive"}}}%%
+flowchart TD
+    Input["Choose MP4<br/>Rear is the default view"] --> Sample["Sample and resize frames<br/>2 seconds or fixed count"]
+    Sample --> FullFrame["Full-frame bike and plate detection<br/>Roboflow"]
+    FullFrame --> BikeCrop["For each bike: crop and run<br/>direction + rider/helmet/plate models"]
+    BikeCrop --> Rules{"Any possible flag?<br/>No helmet, over 2 riders, or wrong way"}
+    Rules -->|Yes| Plate["Match plate<br/>Use crop first; full-frame only if unambiguous"]
+    Plate --> OCR["Optional OCR.Space<br/>Only with plate, key, and request budget"]
+    OCR --> Save["Save flagged evidence locally<br/>Frame, bike crop, metadata, available plate images"]
+    Save --> Review["Human review<br/>Correct plate text and export reviewed CSV"]
+    Rules -->|No| Skip["No event saved"]
+    Skip -. Continue to next bike or frame .-> Sample
+    classDef stage fill:#fffaf0,stroke:#6b6256,color:#2f2c27,stroke-width:2px
+    classDef decision fill:#e9dcc6,stroke:#a54331,color:#2f2c27,stroke-width:2px
+    classDef skipped fill:#f1e7d4,stroke:#6b6256,color:#2f2c27,stroke-dasharray:4 3
+    class Input,Sample,FullFrame,BikeCrop,Plate,OCR,Save,Review stage
+    class Rules decision
+    class Skip skipped
+    linkStyle default stroke:#625a4e,color:#2f2c27,stroke-width:1.6px
+```
+
 ## Models
 
 | Use | Model | Labels |
