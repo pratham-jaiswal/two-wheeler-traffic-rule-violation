@@ -112,7 +112,7 @@
     .empty p { max-width: 38ch; margin: 6px 0 0; font-size: 13px; }
     .detail h3 { margin: 0 0 2px; font-size: 16px; font-weight: 650; }
     .detail-meta { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
-    .evidence { min-height: 230px; max-height: 440px; display: grid; place-items: center; overflow: hidden; background: #dfe3e0; }
+    .evidence { width: 100%; min-height: 230px; max-height: 440px; display: grid; place-items: center; overflow: hidden; padding: 0; border: 0; background: #dfe3e0; color: inherit; cursor: zoom-in; }
     .evidence img { display: block; width: 100%; max-height: 440px; object-fit: contain; }
     .evidence-actions { display: flex; gap: 7px; flex-wrap: wrap; margin: 10px 0 14px; }
     .evidence-actions button { min-height: 34px; padding: 5px 10px; font-size: 12px; }
@@ -176,6 +176,14 @@
             <label for="video">Video</label>
             <select id="video" required><option value="">Loading videos...</option></select>
           </div>
+          <div class="field">
+            <label for="expected-direction">Normal traffic view</label>
+            <select id="expected-direction" aria-describedby="direction-hint" required>
+              <option value="front">Front visible (moving toward camera)</option>
+              <option value="rear" selected>Rear visible (moving away from camera)</option>
+            </select>
+          </div>
+          <p class="hint" id="direction-hint">Assumes a fixed camera monitoring one one-way lane. Rear is selected by default; choose front if normal traffic approaches the camera. Opposite views are flagged as possible wrong-way and need review. This compares orientation, not lane markings. Camera movement, turns, or mixed traffic can cause false flags.</p>
           <button class="primary wide" id="start" type="submit">Start analysis</button>
           <p class="error" id="form-error" role="alert"></p>
         </form>
@@ -201,7 +209,7 @@
             <button class="danger hidden" id="cancel" type="button">Cancel</button>
           </div>
           <div class="progress-track" role="progressbar" aria-label="Analysis progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
-          <div class="counts"><span id="frame-count"></span><span id="request-count"></span></div>
+          <div class="counts"><span id="request-count"></span></div>
           <p class="error" id="job-message" role="status"></p>
         </div>
         <div class="review-layout">
@@ -224,7 +232,7 @@
             <div id="detail" class="hidden">
               <h3 id="detail-title"></h3>
               <p class="detail-meta" id="detail-meta"></p>
-              <div class="evidence"><img id="evidence-image" alt="Selected incident evidence"></div>
+              <button class="evidence" id="evidence-preview" type="button" aria-label="Expand selected evidence"><img id="evidence-image" alt="Selected incident evidence"></button>
               <div id="incident-controls">
               <div class="evidence-actions">
                 <button class="secondary active" type="button" data-image="annotated.jpg">Annotated</button>
@@ -251,7 +259,7 @@
               <p class="error review-message" id="review-message" role="status"></p>
               </div>
             </div>
-            <p class="notice hidden" id="frame-selection-note">Full frame selected. Expand a frame to choose a rider crop.</p>
+            <p class="notice hidden" id="frame-selection-note">Full frame selected. Choose a rider crop from the expanded frame group.</p>
           </section>
         </div>
       </section>
@@ -265,7 +273,7 @@
     <img class="frame-dialog-image" id="frame-dialog-image" alt="Annotated video frame">
   </dialog>
   <script>
-    const state = { jobs: [], job: null, event: null, selectedFrameKey: null, image: 'annotated.jpg', reviewDirty: false, reviewEventId: null, expandedFrames: new Set() };
+    const state = { jobs: [], job: null, event: null, selectedFrameKey: null, image: 'annotated.jpg', reviewDirty: false, reviewEventId: null, expandedFrames: new Set(), starting: false, selectionGeneration: 0 };
     const byId = id => document.getElementById(id);
     const title = value => String(value || '').replaceAll('_', ' ').replace(/\b\w/g, letter => letter.toUpperCase());
     const time = value => value == null ? 'Time unavailable' : `${Math.floor(value / 60)}:${String(Math.floor(value % 60)).padStart(2, '0')}`;
@@ -357,7 +365,7 @@
           });
           const preview = node('button', 'frame-preview');
           preview.type = 'button';
-          preview.setAttribute('aria-label', `Open full image at ${time(first.video_time_seconds)}`);
+          preview.setAttribute('aria-label', `Select frame at ${time(first.video_time_seconds)}`);
           const previewImage = node('img');
           previewImage.alt = '';
           previewImage.loading = 'lazy';
@@ -370,7 +378,6 @@
             state.reviewDirty = false;
             renderEvents();
             renderDetail();
-            openFramePreview(first);
           });
           header.append(toggle, preview);
           group.append(header);
@@ -401,10 +408,20 @@
         });
     }
 
-    function openFramePreview(event) {
-      byId('frame-dialog-title').textContent = 'Full-frame image';
+    function openEvidencePreview() {
+      if (!state.job) return;
+      const event = state.event || state.job.events.find(item => frameKey(item) === state.selectedFrameKey);
+      if (!event) return;
+      const imageTitles = {
+        'annotated.jpg': 'Annotated frame',
+        'original.jpg': 'Original bike crop',
+        'plate.jpg': 'Original plate crop',
+        'plate_enhanced.jpg': 'Enhanced plate crop'
+      };
+      byId('frame-dialog-title').textContent = imageTitles[state.image] || 'Evidence image';
       byId('frame-dialog-meta').textContent = `${time(event.video_time_seconds)} · ${state.job.video}`;
-      byId('frame-dialog-image').src = `/api/jobs/${state.job.id}/events/${event.id}/annotated.jpg`;
+      byId('frame-dialog-image').alt = imageTitles[state.image] || 'Evidence image';
+      byId('frame-dialog-image').src = `/api/jobs/${state.job.id}/events/${event.id}/${state.image}`;
       byId('frame-dialog').showModal();
     }
 
@@ -421,8 +438,11 @@
       if (!hasSelection || !state.job) return;
       const selected = event || frameEvent;
       byId('detail-title').textContent = event ? event.violations.map(title).join(', ') : 'Full-frame evidence';
+      const directionSummary = event?.expected_direction
+        ? ` · View: ${title(event.direction)} (normal: ${title(event.expected_direction)})`
+        : '';
       byId('detail-meta').textContent = event
-        ? `${time(event.video_time_seconds)}${event.models?.motorcycle && Number.isInteger(event.rider_count_estimate) ? ` · Estimated riders: ${event.rider_count_estimate}` : ''} · OCR ${title(event.ocr_status)}`
+        ? `${time(event.video_time_seconds)}${event.models?.motorcycle && Number.isInteger(event.rider_count_estimate) ? ` · Estimated riders: ${event.rider_count_estimate}` : ''} · OCR ${title(event.ocr_status)}${directionSummary}`
         : `${time(frameEvent.video_time_seconds)} · ${selectedFrameEvents.length} rider crop${selectedFrameEvents.length === 1 ? '' : 's'}`;
       if (showingFrame) {
         const frameImage = `/api/jobs/${state.job.id}/events/${frameEvent.id}/annotated.jpg`;
@@ -453,8 +473,10 @@
     }
 
     async function selectJob(id) {
+      const requestGeneration = state.selectionGeneration;
       const previousJobId = state.job?.id;
       const job = await request(`/api/jobs/${id}`);
+      if (requestGeneration !== state.selectionGeneration) return;
       state.job = job;
       if (previousJobId !== id) {
         state.event = null;
@@ -464,7 +486,11 @@
       }
       if (state.event) state.event = job.events.find(event => event.id === state.event.id) || null;
       byId('analysis-title').textContent = job.video;
-      byId('analysis-subtitle').textContent = new Date(job.created_at).toLocaleString();
+      const expectedDirection = job.settings?.expected_direction;
+      const directionSummary = expectedDirection
+        ? ` · Assumes fixed single-lane camera; normal view: ${expectedDirection === 'front' ? 'front visible' : 'rear visible'}`
+        : '';
+      byId('analysis-subtitle').textContent = `${new Date(job.created_at).toLocaleString()}${directionSummary}`;
       byId('job-status').textContent = title(job.status);
       byId('export').href = `/api/jobs/${job.id}/export`;
       byId('export').classList.remove('hidden');
@@ -472,20 +498,30 @@
       const progress = job.progress || {};
       const total = progress.total ?? job.settings.frames ?? 0;
       const processed = progress.processed || 0;
-      const percent = total ? Math.min(100, Math.round(processed / total * 100)) : 0;
+      const actualPercent = total ? Math.min(100, processed / total * 100) : 0;
+      const now = performance.now();
+      if (!state.progressAnimation || state.progressAnimation.jobId !== job.id || state.progressAnimation.processed !== processed) {
+        state.progressAnimation = { jobId: job.id, processed, startedAt: now };
+      }
+      const nextFrameCap = total ? Math.min(100, ((processed + 1) / total) * 100 - 0.1) : 0;
+      const visiblePercent = job.status === 'running' && total
+        ? Math.min(nextFrameCap, actualPercent + (now - state.progressAnimation.startedAt) / 1000 * 0.65)
+        : actualPercent;
+      const percent = Math.floor(visiblePercent);
       const track = byId('progress-track');
       track.classList.toggle('indeterminate', !total && job.status === 'running');
       track.setAttribute('aria-valuenow', percent);
-      track.setAttribute('aria-valuetext', total ? `${percent}%` : 'Preparing sampled frames');
-      byId('progress-fill').style.width = `${percent}%`;
-      const stages = { detecting_vehicles: 'Detecting two-wheelers', analyzing_motorcycle: 'Analyzing two-wheeler', reading_plate: 'Reading plate', frame_complete: 'Frame analyzed' };
+      track.setAttribute('aria-valuetext', total ? `${job.status === 'running' ? 'Approximately ' : ''}${percent}%` : 'Preparing sampled frames');
+      byId('progress-fill').style.width = `${visiblePercent}%`;
+      const stages = { detecting_vehicles: 'Detecting two-wheelers', analyzing_motorcycle: 'Analyzing two-wheeler', checking_direction: 'Checking direction', reading_plate: 'Reading plate', frame_complete: 'Frame analyzed' };
       const stage = stages[progress.stage] || 'Starting analysis';
       const bikeCount = progress.current_bike && progress.total_bikes ? ` (${progress.current_bike}/${progress.total_bikes})` : '';
       byId('progress-label').textContent = job.status === 'running'
-        ? `${total ? `${percent}% · ` : ''}${stage}${bikeCount}`
-        : title(job.status);
-      byId('frame-count').textContent = total ? `${processed} of ${total} frames` : `${processed} frames processed`;
-      byId('request-count').textContent = `Roboflow ${progress.requests?.roboflow || 0} · OCR ${progress.requests?.ocr || 0}`;
+        ? `${total ? `~${percent}% · ` : ''}${stage}${bikeCount}`
+        : `${title(job.status)}${total ? ` · ${percent}%` : ''}`;
+      const requestCount = byId('request-count');
+      requestCount.classList.toggle('hidden', job.settings?.mode !== 2);
+      requestCount.textContent = `Roboflow ${progress.requests?.roboflow || 0} · OCR ${progress.requests?.ocr || 0}`;
       byId('job-message').textContent = job.message || '';
       byId('cancel').classList.toggle('hidden', job.status !== 'running');
       renderJobs();
@@ -497,6 +533,7 @@
       try {
         state.jobs = await request('/api/jobs');
         renderJobs();
+        if (state.starting) return;
         if (state.job) await selectJob(state.job.id);
         else if (state.jobs.length) await selectJob(state.jobs[0].id);
       } catch {
@@ -507,18 +544,60 @@
     byId('job-form').addEventListener('submit', async event => {
       event.preventDefault();
       byId('form-error').textContent = '';
+      const previousJobId = state.job?.id;
+      const payload = { video: byId('video').value, expected_direction: byId('expected-direction').value };
+      let createdJob = null;
+      state.selectionGeneration += 1;
+      state.starting = true;
+      state.job = null;
+      state.event = null;
+      state.selectedFrameKey = null;
+      state.expandedFrames.clear();
+      state.reviewDirty = false;
       byId('start').disabled = true;
-      const payload = { video: byId('video').value };
+      byId('start').textContent = 'Starting...';
+      byId('analysis-title').textContent = payload.video;
+      byId('analysis-subtitle').textContent = 'Submitting analysis request...';
+      byId('job-status').textContent = 'Starting';
+      byId('export').classList.add('hidden');
+      byId('progress-area').classList.remove('hidden');
+      byId('progress-label').textContent = 'Starting analysis';
+      byId('progress-track').classList.add('indeterminate');
+      byId('progress-track').setAttribute('aria-valuenow', '0');
+      byId('progress-track').setAttribute('aria-valuetext', 'Starting analysis');
+      byId('progress-fill').style.width = '30%';
+      byId('request-count').textContent = 'Roboflow 0 · OCR 0';
+      byId('request-count').classList.add('hidden');
+      byId('job-message').textContent = '';
+      byId('cancel').classList.add('hidden');
+      byId('events').replaceChildren(node('p', 'subtle', 'Analysis is starting...'));
+      byId('event-count').textContent = '0';
+      byId('empty-detail').classList.remove('hidden');
+      byId('detail').classList.add('hidden');
+      byId('frame-selection-note').classList.add('hidden');
+      renderJobs();
       try {
-        const job = await request('/api/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-        state.event = null;
-        state.reviewDirty = false;
+        createdJob = await request('/api/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
         state.jobs = await request('/api/jobs');
-        await selectJob(job.id);
+        await selectJob(createdJob.id);
       } catch (error) {
         byId('form-error').textContent = error.message;
+        const restoreJobId = createdJob?.id || previousJobId;
+        if (restoreJobId) {
+          try { await selectJob(restoreJobId); } catch {}
+        } else {
+          byId('analysis-title').textContent = 'Analysis';
+          byId('analysis-subtitle').textContent = 'Select an analysis to review its results.';
+          byId('job-status').textContent = '';
+          byId('progress-area').classList.add('hidden');
+          byId('events').replaceChildren(node('p', 'subtle', 'No incidents to show.'));
+          byId('empty-detail').classList.remove('hidden');
+          byId('detail').classList.add('hidden');
+        }
       } finally {
+        state.starting = false;
         byId('start').disabled = false;
+        byId('start').textContent = 'Start analysis';
       }
     });
 
@@ -533,6 +612,7 @@
     });
 
     byId('filter').addEventListener('change', renderEvents);
+    byId('evidence-preview').addEventListener('click', openEvidencePreview);
     byId('frame-dialog-close').addEventListener('click', () => byId('frame-dialog').close());
     byId('frame-dialog').addEventListener('click', event => {
       if (event.target === byId('frame-dialog')) byId('frame-dialog').close();

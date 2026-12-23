@@ -22,8 +22,10 @@ from inference_sdk.http.utils import executors as inference_executors
 
 RIDER_HELMET_PLATE_MODEL = "helmet-rider-anpr-detection/12"
 MOTORCYCLE_MODEL = "helmet-detection-project/13"
+LANE_DIRECTION_MODEL = "two-wheeler-lane-detection/3"
 PLATE_CLASSES = {"number_plate", "platenumber", "license_plate", "licence_plate"}
 PLATE_CONFIDENCE = 0.2
+LANE_DIRECTION_CONFIDENCE = {"front": 0.1, "rear": 0.4}
 OTHER_CONFIDENCE = 0.4
 ROBOFLOW_URL = "https://detect.roboflow.com"
 OCR_URL = "https://api.ocr.space/parse/image"
@@ -191,6 +193,22 @@ def normalized_class(prediction: dict) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(prediction.get("class", "")).casefold()).strip("_")
 
 
+def classify_direction(predictions: list[dict], expected_direction: str) -> tuple[str, bool]:
+    if expected_direction not in {"front", "rear"}:
+        raise ValueError("Expected direction must be front or rear")
+    observed = {normalized_class(item) for item in predictions} & {"front", "rear"}
+    if "front" in observed:
+        return "front", expected_direction != "front"
+    if "rear" in observed:
+        return "rear", expected_direction != "rear"
+    return "uncertain", False
+
+
+def filter_direction_predictions(predictions: list[dict]) -> list[dict]:
+    return [item for item in predictions
+            if item.get("confidence", 0) >= LANE_DIRECTION_CONFIDENCE.get(normalized_class(item), 1)]
+
+
 def filter_predictions(predictions: list[dict]) -> list[dict]:
     return [item for item in predictions if item.get("confidence", 0) >= (
         PLATE_CONFIDENCE if normalized_class(item) in PLATE_CLASSES else OTHER_CONFIDENCE
@@ -351,8 +369,9 @@ def write_jpeg(path: Path, image: np.ndarray):
 
 
 def save_event(output_dir: Path, frame: np.ndarray, subject: dict, predictions: list[dict], plate: dict | None,
-               flags: list[str], rider_count: int, frame_number: int, fps: float, plate_text: str, ocr_status: str,
-               plate_source: str | None = None):
+               flags: list[str], rider_count: int | None, frame_number: int, fps: float, plate_text: str, ocr_status: str,
+               plate_source: str | None = None, direction: str = "uncertain",
+               expected_direction: str | None = None):
     event_id = uuid4().hex
     event_dir = output_dir / event_id
     event_dir.mkdir(parents=True, exist_ok=False)
@@ -371,12 +390,17 @@ def save_event(output_dir: Path, frame: np.ndarray, subject: dict, predictions: 
             plate_image_available = True
     metadata = {
         "id": event_id, "frame": frame_number, "video_time_seconds": frame_number / fps if fps > 0 else None,
-        "violations": flags, "direction": "uncertain", "rider_count_estimate": rider_count,
+        "violations": flags, "direction": direction, "expected_direction": expected_direction,
+        "rider_count_estimate": rider_count,
         "plate_text": plate_text, "ocr_status": ocr_status, "review_status": "unreviewed",
         "plate_source": plate_source,
         "plate_quality": plate_quality,
         "plate_image_available": plate_image_available, "plate_enhanced_available": plate_image_available,
-        "models": {"motorcycle": MOTORCYCLE_MODEL, "rider_helmet_plate": RIDER_HELMET_PLATE_MODEL}, "detections": predictions,
+        "models": {
+            "motorcycle": MOTORCYCLE_MODEL,
+            "rider_helmet_plate": RIDER_HELMET_PLATE_MODEL,
+            **({"lane_direction": LANE_DIRECTION_MODEL} if expected_direction else {}),
+        }, "detections": predictions,
         "created_at": datetime.now().astimezone().isoformat(),
     }
     (event_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
@@ -384,7 +408,9 @@ def save_event(output_dir: Path, frame: np.ndarray, subject: dict, predictions: 
 
 
 def analyze_video(video_path: str, frame_count: int, budget: RequestBudget, output_dir: str | None = None,
-                  frame_interval_seconds: float = 2.0):
+                  frame_interval_seconds: float = 2.0, expected_direction: str | None = None):
+    if expected_direction is not None and expected_direction not in {"front", "rear"}:
+        raise ValueError("Expected direction must be front or rear")
     capture = cv2.VideoCapture(video_path)
     if not capture.isOpened():
         raise ValueError("Unable to open the input video")
@@ -398,6 +424,7 @@ def analyze_video(video_path: str, frame_count: int, budget: RequestBudget, outp
         if not roboflow_key:
             raise ValueError("Roboflow API configuration is missing")
         rider_client = create_client(roboflow_key, PLATE_CONFIDENCE, 0.4)
+        direction_client = create_client(roboflow_key, min(LANE_DIRECTION_CONFIDENCE.values()), 0.4) if expected_direction else rider_client
         destination = Path(output_dir) if output_dir else Path("Violations") / datetime.now().strftime("%d-%m-%Y") / uuid4().hex
         destination.mkdir(parents=True, exist_ok=True)
         processed = 0
@@ -428,13 +455,28 @@ def analyze_video(video_path: str, frame_count: int, budget: RequestBudget, outp
                 crop = original[crop_top:crop_bottom, crop_left:crop_right]
                 crop_scale = min(1.0, 1280 / max(crop.shape[:2]))
                 crop_input = cv2.resize(crop, None, fx=crop_scale, fy=crop_scale, interpolation=cv2.INTER_AREA) if crop_scale < 1 else crop
+                direction = "uncertain"
+                wrong_way = False
+                direction_predictions = []
+                if expected_direction:
+                    emit("PROGRESS", {"processed": processed, "total": len(frame_indices), "requests": budget.counts, "stage": "checking_direction", "current_bike": index + 1, "total_bikes": len(motorcycles)})
+                    direction_predictions = filter_direction_predictions(
+                        direction_client.infer(crop_input, model_id=LANE_DIRECTION_MODEL)["predictions"]
+                    )
+                    direction_predictions = [
+                        crop_prediction_to_frame(item, crop_left, crop_top,
+                                                 crop.shape[1] / crop_input.shape[1],
+                                                 crop.shape[0] / crop_input.shape[0])
+                        for item in direction_predictions
+                    ]
+                    direction, wrong_way = classify_direction(direction_predictions, expected_direction)
                 crop_predictions = filter_predictions(rider_client.infer(crop_input, model_id=RIDER_HELMET_PLATE_MODEL)["predictions"])
                 mapped = [crop_prediction_to_frame(item, crop_left, crop_top, crop.shape[1] / crop_input.shape[1], crop.shape[0] / crop_input.shape[0]) for item in crop_predictions]
                 owned = [item for group_index, group in enumerate(associate_objects(motorcycles, mapped)) if group_index == index for item in group]
                 statuses = [item for item in owned if normalized_class(item) in {"with_helmet", "without_helmet", "helmet", "withhelmet", "no_helmet", "nohelmet"}]
-                if not statuses:
-                    continue
-                flags, rider_count = classify_helmet_statuses(statuses)
+                flags, rider_count = classify_helmet_statuses(statuses) if statuses else ([], None)
+                if wrong_way:
+                    flags.append("possible_wrong_way")
                 if not flags:
                     continue
                 crop_plates = [item for item in mapped if normalized_class(item) in PLATE_CLASSES]
@@ -453,8 +495,9 @@ def analyze_video(video_path: str, frame_count: int, budget: RequestBudget, outp
                             ocr_status = "read" if plate_text else "unreadable"
                         except (requests.RequestException, ValueError, RequestLimitReached):
                             ocr_status = "failed"
-                save_event(destination, original, motorcycle, [*original_predictions, *owned], best_plate,
-                           flags, rider_count, frame_number, fps, plate_text, ocr_status, plate_source)
+                save_event(destination, original, motorcycle, [*original_predictions, *owned, *direction_predictions], best_plate,
+                           flags, rider_count, frame_number, fps, plate_text, ocr_status, plate_source,
+                           direction, expected_direction)
             processed += 1
             emit("PROGRESS", {"processed": processed, "total": len(frame_indices), "requests": budget.counts, "stage": "frame_complete"})
         return {"status": "completed", "processed": processed, "total": len(frame_indices), "requests": budget.counts}
@@ -464,14 +507,14 @@ def analyze_video(video_path: str, frame_count: int, budget: RequestBudget, outp
 
 def main(video_path: str = "input.mp4", frame_count: int = 10, roboflow_limit: int = 100,
     ocr_limit: int = 10, output_dir: str | None = None, unlimited_requests: bool = False,
-    frame_interval_seconds: float = 2.0):
+    frame_interval_seconds: float = 2.0, expected_direction: str | None = None):
     budget = RequestBudget(None, None) if unlimited_requests else RequestBudget(roboflow_limit, ocr_limit)
     session = BudgetedSession(budget)
     sessions = inference_executors._REQUESTS_SESSION_LOCAL
     previous_session = getattr(sessions, "session", None)
     sessions.session = session
     try:
-        result = analyze_video(video_path, frame_count, budget, output_dir, frame_interval_seconds)
+        result = analyze_video(video_path, frame_count, budget, output_dir, frame_interval_seconds, expected_direction)
         emit("SUMMARY", result)
         return result
     except RequestLimitReached:
@@ -493,10 +536,12 @@ def cli():
     parser.add_argument("--roboflow-limit", type=int, default=100)
     parser.add_argument("--ocr-limit", type=int, default=10)
     parser.add_argument("--unlimited-requests", action="store_true")
+    parser.add_argument("--expected-direction", choices=("front", "rear"), help="Normal visible motorcycle view for a fixed single-lane camera")
     parser.add_argument("--output")
     args = parser.parse_args()
     try:
-        result = main(args.video, args.frames, args.roboflow_limit, args.ocr_limit, args.output, args.unlimited_requests, args.frame_interval)
+        result = main(args.video, args.frames, args.roboflow_limit, args.ocr_limit, args.output,
+                  args.unlimited_requests, args.frame_interval, args.expected_direction)
         return 2 if result["status"] == "partial" else 0
     except (ValueError, OSError, requests.RequestException):
         emit("ERROR", {"message": "Analysis failed. Check the video, configuration, and network connection."})

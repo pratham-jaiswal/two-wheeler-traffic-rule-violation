@@ -71,7 +71,7 @@ def processing_settings() -> dict:
     values = {"mode": mode}
     for name, default, minimum in (
         ("TRAFFIC_FRAME_COUNT", 1 if mode == 1 else 10, 1),
-        ("TRAFFIC_ROBOFLOW_LIMIT", 2 if mode == 1 else 100, 1),
+        ("TRAFFIC_ROBOFLOW_LIMIT", 3 if mode == 1 else 100, 1),
         ("TRAFFIC_OCR_LIMIT", 1 if mode == 1 else 10, 0),
     ):
         try:
@@ -223,7 +223,11 @@ def run_job(job_id: str, process: subprocess.Popen):
 
 def start_job(data: dict) -> dict:
     path = video_path(data.get("video", ""))
+    expected_direction = data.get("expected_direction", "rear")
+    if expected_direction not in {"front", "rear"}:
+        raise ValueError("Choose the normal front or rear view for this camera")
     values = processing_settings()
+    values["expected_direction"] = expected_direction
     mode = values["mode"]
     with LOCK:
         if PROCESSES:
@@ -236,7 +240,8 @@ def start_job(data: dict) -> dict:
                "progress": {"processed": 0, "total": values["frames"], "requests": {"roboflow": 0, "ocr": 0}}}
         write_json(directory / "job.json", job)
         command = [sys.executable, "-m", "two_wheeler_traffic_rule_violation.pipeline", "--video", str(path),
-                   "--frames", str(values["frames"]), "--output", str(directory / "events")]
+                   "--frames", str(values["frames"]), "--output", str(directory / "events"),
+                   "--expected-direction", expected_direction]
         if mode == 0:
             command.extend(["--unlimited-requests", "--frame-interval", str(values["frame_interval_seconds"])])
         else:
