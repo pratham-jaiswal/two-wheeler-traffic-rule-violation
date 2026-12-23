@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Roadview | Traffic review</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #252b29;
+      --muted: #59635f;
+      --line: #cbd2ce;
+      --ground: #ecefed;
+      --surface: #f7f8f6;
+      --panel: #e3e7e4;
+      --accent: #874b3d;
+      --accent-hover: #713b30;
+      --accent-soft: #efe2dd;
+      --warning: #80540f;
+      --warning-soft: #f2ead8;
+      --success: #35624f;
+      --danger: #983d35;
+      --focus: #745044;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--ground); color: var(--ink); font: 15px/1.5 "Segoe UI", Tahoma, sans-serif; }
+    button, input, select { font: inherit; border-radius: 4px; }
+    button { cursor: pointer; }
+    button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+    button:disabled { cursor: not-allowed; opacity: .58; }
+    ::selection { background: #e5c7bb; color: var(--ink); }
+    .site-header { min-height: 66px; display: flex; align-items: center; gap: 12px; padding: 0 max(24px, calc((100vw - 1440px) / 2)); background: var(--surface); border-bottom: 1px solid var(--line); }
+    .brand-mark { width: 32px; height: 32px; display: grid; place-items: center; border: 1px solid var(--accent); color: var(--accent); font-weight: 700; border-radius: 4px; }
+    .brand-name { font-size: 17px; font-weight: 700; }
+    .header-divider { height: 22px; border-left: 1px solid var(--line); margin: 0 4px; }
+    .header-context { color: var(--muted); font-size: 13px; }
+    .page { max-width: 1440px; margin: 0 auto; padding: 26px 28px 48px; }
+    .page-heading { margin: 0 0 22px; }
+    .page-heading h1 { margin: 0 0 4px; font-size: 26px; line-height: 1.25; font-weight: 650; }
+    .page-heading p { max-width: 68ch; margin: 0; color: var(--muted); }
+    .workbench { display: grid; grid-template-columns: minmax(250px, 300px) minmax(0, 1fr); gap: 28px; align-items: start; }
+    .setup-column, .review-column { min-width: 0; }
+    .setup-column { padding-right: 22px; border-right: 1px solid var(--line); }
+    .section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 0 16px; }
+    .section-heading h2 { margin: 0; font-size: 17px; font-weight: 650; }
+    .field { display: grid; gap: 6px; margin: 0 0 16px; }
+    .field label, .field-label { font-size: 13px; font-weight: 600; }
+    select, input[type="number"], input[type="text"] { width: 100%; min-height: 40px; padding: 8px 10px; border: 1px solid #aeb9b3; background: var(--surface); color: var(--ink); }
+    input[type="number"] { font-variant-numeric: tabular-nums; }
+    .hidden { display: none !important; }
+    .hint { margin: -8px 0 14px; color: var(--muted); font-size: 12px; }
+    .primary, .secondary, .danger { min-height: 40px; padding: 8px 13px; border: 1px solid transparent; font-weight: 650; }
+    .primary { color: #fff; background: var(--accent); }
+    .primary:hover { background: var(--accent-hover); }
+    .secondary { color: var(--ink); background: var(--surface); border-color: #aeb9b3; }
+    .secondary:hover { background: var(--panel); }
+    .danger { color: var(--danger); background: var(--surface); border-color: #c9aaa5; }
+    .wide { width: 100%; }
+    .error { min-height: 20px; margin: 8px 0 0; color: var(--danger); font-size: 13px; }
+    .recent { margin-top: 26px; padding-top: 17px; border-top: 1px solid var(--line); }
+    .run-list { display: grid; gap: 3px; max-height: 280px; overflow: auto; }
+    .run-button { width: 100%; padding: 8px 9px; border: 1px solid transparent; background: transparent; color: var(--ink); text-align: left; }
+    .run-button:hover, .run-button.active { border-color: var(--line); background: var(--surface); }
+    .run-button strong, .run-button span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .run-button strong { font-size: 12px; font-weight: 650; }
+    .run-button span { color: var(--muted); font-size: 11px; }
+    .subtle { color: var(--muted); font-size: 12px; }
+    .analysis-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding-bottom: 15px; border-bottom: 1px solid var(--line); }
+    .analysis-heading h2 { margin: 0 0 3px; font-size: 19px; font-weight: 650; }
+    .analysis-heading p { margin: 0; color: var(--muted); font-size: 13px; }
+    .analysis-tools { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .job-status { color: var(--accent); font-size: 12px; font-weight: 650; }
+    a { color: var(--accent); font-size: 13px; font-weight: 600; text-underline-offset: 3px; }
+    .progress-wrap { padding: 13px 0; border-bottom: 1px solid var(--line); }
+    .progress-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
+    .progress-track { height: 6px; margin: 8px 0; overflow: hidden; background: #d3d9d5; border-radius: 3px; }
+    .progress-fill { width: 0; height: 100%; background: var(--accent); transition: width 180ms ease-out; }
+    .progress-track.indeterminate .progress-fill { width: 30%; animation: progress-sweep 1.2s ease-in-out infinite alternate; }
+    @keyframes progress-sweep { from { transform: translateX(0); } to { transform: translateX(230%); } }
+    .counts { display: flex; gap: 18px; flex-wrap: wrap; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .review-layout { display: grid; grid-template-columns: minmax(205px, 250px) minmax(0, 1fr); gap: 22px; margin-top: 20px; }
+    .incident-column, .detail { min-width: 0; }
+    .incident-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+    .incident-heading h3 { margin: 0; font-size: 14px; font-weight: 650; }
+    .incident-heading select { width: auto; min-height: 34px; padding: 5px 8px; font-size: 12px; }
+    .event-list { display: grid; align-content: start; max-height: 570px; overflow: auto; }
+    .event { width: 100%; padding: 10px 8px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--ink); text-align: left; }
+    .event:hover, .event.active { background: var(--accent-soft); }
+    .event-title { display: block; font-size: 12px; font-weight: 650; }
+    .event-meta { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
+    .empty { min-height: 260px; display: grid; align-content: center; justify-items: center; padding: 24px; border: 1px dashed #aeb9b3; color: var(--muted); text-align: center; }
+    .empty strong { color: var(--ink); font-size: 15px; font-weight: 650; }
+    .empty p { max-width: 38ch; margin: 6px 0 0; font-size: 13px; }
+    .detail h3 { margin: 0 0 2px; font-size: 16px; font-weight: 650; }
+    .detail-meta { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
+    .evidence { min-height: 230px; max-height: 440px; display: grid; place-items: center; overflow: hidden; background: #dfe3e0; }
+    .evidence img { display: block; width: 100%; max-height: 440px; object-fit: contain; }
+    .evidence-actions { display: flex; gap: 7px; flex-wrap: wrap; margin: 10px 0 14px; }
+    .evidence-actions button { min-height: 34px; padding: 5px 10px; font-size: 12px; }
+    .evidence-actions button.active { border-color: var(--accent); background: var(--accent-soft); }
+    .plate-reading { margin: 0 0 14px; padding: 9px 11px; border-left: 3px solid var(--accent); background: var(--surface); }
+    .plate-reading strong { display: block; margin-bottom: 2px; font-size: 12px; }
+    .plate-reading p { margin: 0; overflow-wrap: anywhere; color: var(--muted); font-size: 13px; }
+    .notice { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
+    .review-form { display: grid; grid-template-columns: minmax(150px, .7fr) minmax(180px, 1fr) auto; align-items: end; gap: 10px; }
+    .review-form .field { margin: 0; }
+    .review-form button { min-height: 40px; white-space: nowrap; }
+    .review-message { margin: 8px 0 0; }
+    @media (max-width: 980px) {
+      .page { padding-right: 22px; padding-left: 22px; }
+      .workbench { grid-template-columns: minmax(230px, 280px) minmax(0, 1fr); gap: 20px; }
+      .setup-column { padding-right: 16px; }
+      .review-layout { grid-template-columns: minmax(170px, 210px) minmax(0, 1fr); gap: 16px; }
+      .review-form { grid-template-columns: 1fr 1fr; }
+      .review-form button { grid-column: 1 / -1; }
+    }
+    @media (max-width: 760px) {
+      .site-header { min-height: 58px; padding: 0 18px; }
+      .page { padding: 20px 18px 36px; }
+      .workbench { grid-template-columns: minmax(0, 1fr); gap: 26px; }
+      .setup-column { padding: 0 0 20px; border-right: 0; border-bottom: 1px solid var(--line); }
+      .recent { margin-top: 20px; }
+      .review-layout { grid-template-columns: minmax(0, 1fr); }
+      .event-list { max-height: 230px; }
+    }
+    @media (max-width: 480px) {
+      .page-heading h1 { font-size: 23px; }
+      .header-context, .header-divider { display: none; }
+      .analysis-heading { display: block; }
+      .analysis-tools { margin-top: 8px; }
+      .review-form { grid-template-columns: minmax(0, 1fr); }
+      .review-form button { grid-column: auto; }
+      .counts { gap: 8px 14px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <span class="brand-mark" aria-hidden="true">R</span>
+    <span class="brand-name">Roadview</span>
+    <span class="header-divider" aria-hidden="true"></span>
+    <span class="header-context">Traffic footage review</span>
+  </header>
+  <main class="page">
+    <div class="page-heading">
+      <h1>Review traffic footage</h1>
+      <p>Analyze recorded video, inspect potential incidents, and save operator review.</p>
+    </div>
+    <div class="workbench">
+      <section class="setup-column" aria-labelledby="new-analysis">
+        <div class="section-heading"><h2 id="new-analysis">New analysis</h2></div>
+        <form id="job-form">
+          <div class="field">
+            <label for="video">Video</label>
+            <select id="video" required><option value="">Loading videos...</option></select>
+          </div>
+          <button class="primary wide" id="start" type="submit">Start analysis</button>
+          <p class="error" id="form-error" role="alert"></p>
+        </form>
+        <section class="recent" aria-labelledby="recent-analyses">
+          <div class="section-heading"><h2 id="recent-analyses">Recent analyses</h2></div>
+          <div class="run-list" id="jobs"><p class="subtle">No analyses yet.</p></div>
+        </section>
+      </section>
+      <section class="review-column" aria-labelledby="analysis-title">
+        <div class="analysis-heading">
+          <div>
+            <h2 id="analysis-title">Analysis</h2>
+            <p id="analysis-subtitle">Select an analysis to review its results.</p>
+          </div>
+          <div class="analysis-tools">
+            <span class="job-status" id="job-status"></span>
+            <a class="hidden" id="export" href="#">Export reviewed CSV</a>
+          </div>
+        </div>
+        <div class="progress-wrap hidden" id="progress-area">
+          <div class="progress-row">
+            <strong id="progress-label">Processing</strong>
+            <button class="danger hidden" id="cancel" type="button">Cancel</button>
+          </div>
+          <div class="progress-track" role="progressbar" aria-label="Analysis progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+          <div class="counts"><span id="frame-count"></span><span id="request-count"></span></div>
+          <p class="error" id="job-message" role="status"></p>
+        </div>
+        <div class="review-layout">
+          <section class="incident-column" aria-labelledby="incident-heading">
+            <div class="incident-heading">
+              <h3 id="incident-heading">Incidents <span id="event-count">0</span></h3>
+              <select id="filter" aria-label="Filter by review status">
+                <option value="all">All</option><option value="unreviewed">Unreviewed</option>
+                <option value="confirmed">Confirmed</option><option value="rejected">Rejected</option>
+                <option value="uncertain">Uncertain</option>
+              </select>
+            </div>
+            <div class="event-list" id="events"><p class="subtle">No incidents to show.</p></div>
+          </section>
+          <section class="detail" aria-label="Incident evidence and review">
+            <div class="empty" id="empty-detail">
+              <strong>No incident selected</strong>
+              <p>Choose an incident to inspect its evidence and record a review.</p>
+            </div>
+            <div id="detail" class="hidden">
+              <h3 id="detail-title"></h3>
+              <p class="detail-meta" id="detail-meta"></p>
+              <div class="evidence"><img id="evidence-image" alt="Selected incident evidence"></div>
+              <div class="evidence-actions">
+                <button class="secondary active" type="button" data-image="annotated.jpg">Annotated</button>
+                <button class="secondary" type="button" data-image="original.jpg">Original crop</button>
+                <button class="secondary" type="button" data-image="plate.jpg">Original plate</button>
+                <button class="secondary" type="button" data-image="plate_enhanced.jpg">Enhanced plate</button>
+              </div>
+              <div class="plate-reading"><strong>OCR result</strong><p id="ocr-result" aria-live="polite"></p></div>
+              <p class="notice">Detections and direction require human review.</p>
+              <form class="review-form" id="review-form">
+                <div class="field">
+                  <label for="review-status">Review status</label>
+                  <select id="review-status">
+                    <option value="unreviewed">Unreviewed</option><option value="confirmed">Confirmed</option>
+                    <option value="rejected">Rejected</option><option value="uncertain">Uncertain</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="plate-text">Plate reading</label>
+                  <input id="plate-text" type="text" maxlength="100" autocomplete="off">
+                </div>
+                <button class="primary" type="submit">Save review</button>
+              </form>
+              <p class="error review-message" id="review-message" role="status"></p>
+            </div>
+          </section>
+        </div>
+      </section>
+    </div>
+  </main>
+  <script>
+    const state = { jobs: [], job: null, event: null, image: 'annotated.jpg', reviewDirty: false, reviewEventId: null };
+    const byId = id => document.getElementById(id);
+    const title = value => String(value || '').replaceAll('_', ' ').replace(/\b\w/g, letter => letter.toUpperCase());
+    const time = value => value == null ? 'Time unavailable' : `${Math.floor(value / 60)}:${String(Math.floor(value % 60)).padStart(2, '0')}`;
+
+    async function request(url, options) {
+      const response = await fetch(url, options);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Request failed');
+      return data;
+    }
+
+    function node(tag, className, text) {
+      const element = document.createElement(tag);
+      if (className) element.className = className;
+      if (text !== undefined) element.textContent = text;
+      return element;
+    }
+
+    async function loadVideos() {
+      const videos = await request('/api/videos');
+      const select = byId('video');
+      select.replaceChildren();
+      if (!videos.length) {
+        select.append(node('option', '', 'No videos available'));
+        byId('start').disabled = true;
+        return;
+      }
+      videos.forEach(video => {
+        const option = node('option', '', video);
+        option.value = video;
+        select.append(option);
+      });
+    }
+
+    function renderJobs() {
+      const list = byId('jobs');
+      list.replaceChildren();
+      if (!state.jobs.length) {
+        list.append(node('p', 'subtle', 'No analyses yet.'));
+        return;
+      }
+      state.jobs.forEach(job => {
+        const button = node('button', `run-button${state.job?.id === job.id ? ' active' : ''}`);
+        button.type = 'button';
+        button.append(node('strong', '', job.video), node('span', '', `${title(job.status)} · ${new Date(job.created_at).toLocaleString()}`));
+        button.addEventListener('click', () => selectJob(job.id));
+        list.append(button);
+      });
+    }
+
+    function renderEvents() {
+      const list = byId('events');
+      list.replaceChildren();
+      const events = state.job?.events || [];
+      byId('event-count').textContent = events.length;
+      const filter = byId('filter').value;
+      const filtered = events.filter(event => filter === 'all' || event.review_status === filter);
+      if (!filtered.length) {
+        list.append(node('p', 'subtle', 'No incidents to show.'));
+        return;
+      }
+      filtered.forEach(event => {
+        const button = node('button', `event${state.event?.id === event.id ? ' active' : ''}`);
+        button.type = 'button';
+        button.append(node('span', 'event-title', event.violations.map(title).join(', ')), node('span', 'event-meta', `${time(event.video_time_seconds)} · ${title(event.review_status)}`));
+        button.addEventListener('click', () => {
+          state.event = event;
+          state.image = 'annotated.jpg';
+          state.reviewDirty = false;
+          state.reviewEventId = event.id;
+          renderEvents();
+          renderDetail();
+        });
+        list.append(button);
+      });
+    }
+
+    function renderDetail() {
+      const event = state.event;
+      byId('empty-detail').classList.toggle('hidden', !!event);
+      byId('detail').classList.toggle('hidden', !event);
+      if (!event || !state.job) return;
+      byId('detail-title').textContent = event.violations.map(title).join(', ');
+      byId('detail-meta').textContent = `${time(event.video_time_seconds)} · Frame ${event.frame} · OCR ${title(event.ocr_status)}`;
+      const plateAvailable = event.plate_image_available ?? event.ocr_status !== 'not_detected';
+      const enhancedAvailable = event.plate_enhanced_available ?? false;
+      let ocrResult = event.plate_text ? `Recognized text: ${event.plate_text}` : 'No text recognized.';
+      if (event.ocr_status === 'unavailable') ocrResult = plateAvailable ? 'OCR is unavailable. Use the enhanced plate view for manual reading.' : 'OCR is unavailable and no plate crop was saved.';
+      if (event.ocr_status === 'not_detected') ocrResult = 'No plate was detected in this incident.';
+      if (event.ocr_status === 'failed') ocrResult = 'OCR request failed. The original and enhanced plate crops are still available for review.';
+      byId('ocr-result').textContent = ocrResult;
+      if (!state.reviewDirty || state.reviewEventId !== event.id) {
+        byId('review-status').value = event.review_status;
+        byId('plate-text').value = event.corrected_plate_text ?? event.plate_text ?? '';
+        state.reviewEventId = event.id;
+        state.reviewDirty = false;
+      }
+      document.querySelectorAll('[data-image]').forEach(button => {
+        button.classList.toggle('active', button.dataset.image === state.image);
+        button.disabled = (button.dataset.image === 'plate.jpg' && !plateAvailable) || (button.dataset.image === 'plate_enhanced.jpg' && !enhancedAvailable);
+      });
+      const imageUrl = `/api/jobs/${state.job.id}/events/${event.id}/${state.image}`;
+      if (!byId('evidence-image').src.endsWith(imageUrl)) byId('evidence-image').src = imageUrl;
+    }
+
+    async function selectJob(id) {
+      const job = await request(`/api/jobs/${id}`);
+      state.job = job;
+      if (state.event) state.event = job.events.find(event => event.id === state.event.id) || null;
+      byId('analysis-title').textContent = job.video;
+      byId('analysis-subtitle').textContent = new Date(job.created_at).toLocaleString();
+      byId('job-status').textContent = title(job.status);
+      byId('export').href = `/api/jobs/${job.id}/export`;
+      byId('export').classList.remove('hidden');
+      byId('progress-area').classList.remove('hidden');
+      const progress = job.progress || {};
+      const total = progress.total ?? job.settings.frames ?? 0;
+      const processed = progress.processed || 0;
+      const percent = total ? Math.min(100, Math.round(processed / total * 100)) : 0;
+      const track = byId('progress-track');
+      track.classList.toggle('indeterminate', !total && job.status === 'running');
+      track.setAttribute('aria-valuenow', percent);
+      track.setAttribute('aria-valuetext', total ? `${percent}%` : 'Processing all frames');
+      byId('progress-fill').style.width = `${percent}%`;
+      byId('progress-label').textContent = job.status === 'running' ? 'Processing' : title(job.status);
+      byId('frame-count').textContent = total ? `${processed} of ${total} frames` : `${processed} frames processed`;
+      byId('request-count').textContent = `Roboflow ${progress.requests?.roboflow || 0} · OCR ${progress.requests?.ocr || 0}`;
+      byId('job-message').textContent = job.message || '';
+      byId('cancel').classList.toggle('hidden', job.status !== 'running');
+      renderJobs();
+      renderEvents();
+      renderDetail();
+    }
+
+    async function refresh() {
+      try {
+        state.jobs = await request('/api/jobs');
+        renderJobs();
+        if (state.job) await selectJob(state.job.id);
+        else if (state.jobs.length) await selectJob(state.jobs[0].id);
+      } catch {
+        byId('form-error').textContent = 'Unable to connect to the local dashboard. Check that the server is running.';
+      }
+    }
+
+    byId('job-form').addEventListener('submit', async event => {
+      event.preventDefault();
+      byId('form-error').textContent = '';
+      byId('start').disabled = true;
+      const payload = { video: byId('video').value };
+      try {
+        const job = await request('/api/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        state.event = null;
+        state.reviewDirty = false;
+        state.jobs = await request('/api/jobs');
+        await selectJob(job.id);
+      } catch (error) {
+        byId('form-error').textContent = error.message;
+      } finally {
+        byId('start').disabled = false;
+      }
+    });
+
+    byId('cancel').addEventListener('click', async () => {
+      if (!state.job) return;
+      try {
+        await request(`/api/jobs/${state.job.id}/cancel`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        await refresh();
+      } catch (error) {
+        byId('job-message').textContent = error.message;
+      }
+    });
+
+    byId('filter').addEventListener('change', renderEvents);
+    document.querySelectorAll('[data-image]').forEach(button => button.addEventListener('click', () => {
+      state.image = button.dataset.image;
+      renderDetail();
+    }));
+    byId('review-form').addEventListener('input', () => { state.reviewDirty = true; });
+    byId('review-form').addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!state.event) return;
+      try {
+        state.event = await request(`/api/jobs/${state.job.id}/events/${state.event.id}/review`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: byId('review-status').value, plate_text: byId('plate-text').value })
+        });
+        state.reviewDirty = false;
+        await selectJob(state.job.id);
+        byId('review-message').textContent = 'Review saved.';
+      } catch (error) {
+        byId('review-message').textContent = error.message;
+      }
+    });
+
+    loadVideos().catch(() => { byId('form-error').textContent = 'Unable to load videos.'; });
+    refresh();
+    setInterval(refresh, 3000);
+  </script>
+</body>
+</html>
