@@ -18,8 +18,7 @@ from inference_sdk import InferenceConfiguration, InferenceHTTPClient
 from inference_sdk.http.utils import executors as inference_executors
 
 
-HELMET_MODEL = "helmet-detection-project/13"
-FACE_MODEL = "face-detection-mik1i/21"
+RIDER_HELMET_PLATE_MODEL = "helmet-rider-anpr-detection/12"
 ROBOFLOW_URL = "https://detect.roboflow.com"
 OCR_URL = "https://api.ocr.space/parse/image"
 
@@ -101,30 +100,30 @@ def associate_objects(motorcycles: list[dict], objects: list[dict]) -> list[list
     return associations
 
 
-def rider_head_detections(predictions: list[dict]) -> list[dict]:
-    return [item for item in predictions if item.get("class") in {"face", "head"}]
+def normalized_class(prediction: dict) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(prediction.get("class", "")).casefold()).strip("_")
 
 
-def classify_riders(faces: list[dict], helmets: list[dict]) -> tuple[list[str], int]:
-    if not faces and not helmets:
-        return [], 0
-    remaining = list(helmets)
-    uncovered = 0
-    for face in faces:
-        matches = [(intersection_fraction(face, helmet), index) for index, helmet in enumerate(remaining)]
-        if matches and max(matches)[0] > 0.6:
-            remaining.pop(max(matches)[1])
-        else:
-            uncovered += 1
-    rider_count = uncovered + len(helmets)
-    flags = []
-    if uncovered:
-        flags.append("possible_no_helmet")
-    elif not helmets:
-        flags.append("helmet_uncertain")
-    if rider_count > 2:
-        flags.append("possible_triple_riding")
-    return flags, rider_count
+def nearest_detection(subject: dict, candidates: list[dict], maximum_gap: float = 1.5) -> dict | None:
+    subject_left = subject["x"] - subject["width"] / 2
+    subject_top = subject["y"] - subject["height"] / 2
+    subject_right = subject["x"] + subject["width"] / 2
+    subject_bottom = subject["y"] + subject["height"] / 2
+    scale = max(1.0, float(np.hypot(subject["width"], subject["height"])))
+    ranked = []
+    for candidate in candidates:
+        candidate_left = candidate["x"] - candidate["width"] / 2
+        candidate_top = candidate["y"] - candidate["height"] / 2
+        candidate_right = candidate["x"] + candidate["width"] / 2
+        candidate_bottom = candidate["y"] + candidate["height"] / 2
+        gap_x = max(subject_left - candidate_right, candidate_left - subject_right, 0)
+        gap_y = max(subject_top - candidate_bottom, candidate_top - subject_bottom, 0)
+        distance = float(np.hypot(gap_x, gap_y)) / scale
+        ranked.append((distance, -float(candidate.get("confidence", 0)), candidate))
+    if not ranked:
+        return None
+    distance, _, candidate = min(ranked, key=lambda item: (item[0], item[1]))
+    return candidate if distance <= maximum_gap else None
 
 
 def enhance_plate(image: np.ndarray) -> np.ndarray:
@@ -171,7 +170,7 @@ def draw_detections(frame: np.ndarray, predictions: list[dict]) -> np.ndarray:
     height, width = annotated.shape[:2]
     line_width = max(3, round(max(height, width) / 720))
     text_scale = max(0.55, max(height, width) / 2400)
-    colors = {"motorcyclist": (35, 155, 40), "helmet": (210, 115, 20), "license_plate": (25, 100, 235), "face": (180, 90, 160), "head": (180, 90, 160)}
+    colors = {"motorcyclist": (35, 155, 40), "rider": (35, 155, 40), "helmet": (210, 115, 20), "with helmet": (210, 115, 20), "without helmet": (20, 35, 220), "license_plate": (25, 100, 235), "number plate": (25, 100, 235), "face": (180, 90, 160), "head": (180, 90, 160)}
     for prediction in predictions:
         left, top, right, bottom = box(prediction, width, height)
         color = colors.get(prediction.get("class"), (100, 100, 100))
@@ -200,13 +199,13 @@ def write_jpeg(path: Path, image: np.ndarray):
     path.write_bytes(encoded.tobytes())
 
 
-def save_event(output_dir: Path, frame: np.ndarray, motorcycle: dict, predictions: list[dict], plate: dict | None,
+def save_event(output_dir: Path, frame: np.ndarray, subject: dict, predictions: list[dict], plate: dict | None,
                flags: list[str], rider_count: int, frame_number: int, fps: float, plate_text: str, ocr_status: str):
     event_id = uuid4().hex
     event_dir = output_dir / event_id
     event_dir.mkdir(parents=True, exist_ok=False)
     height, width = frame.shape[:2]
-    left, top, right, bottom = box(motorcycle, width, height)
+    left, top, right, bottom = box(subject, width, height)
     write_jpeg(event_dir / "original.jpg", frame[top:bottom, left:right])
     write_jpeg(event_dir / "annotated.jpg", draw_detections(frame, predictions))
     plate_image_available = False
@@ -223,7 +222,7 @@ def save_event(output_dir: Path, frame: np.ndarray, motorcycle: dict, prediction
         "violations": flags, "direction": "uncertain", "rider_count_estimate": rider_count,
         "plate_text": plate_text, "ocr_status": ocr_status, "review_status": "unreviewed",
         "plate_image_available": plate_image_available, "plate_enhanced_available": plate_image_available,
-        "models": {"helmet": HELMET_MODEL, "face": FACE_MODEL}, "detections": predictions,
+        "models": {"rider_helmet_plate": RIDER_HELMET_PLATE_MODEL}, "detections": predictions,
         "created_at": datetime.now().astimezone().isoformat(),
     }
     (event_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
@@ -243,8 +242,7 @@ def analyze_video(video_path: str, frame_count: int, budget: RequestBudget, outp
         ocr_key = os.environ.get("OCR_SPACE_API")
         if not roboflow_key:
             raise ValueError("Roboflow API configuration is missing")
-        helmet_client = create_client(roboflow_key, 0.4, 0.4)
-        face_client = create_client(roboflow_key, 0.4, 0.3)
+        rider_client = create_client(roboflow_key, 0.4, 0.4)
         destination = Path(output_dir) if output_dir else Path("Violations") / datetime.now().strftime("%d-%m-%Y") / uuid4().hex
         destination.mkdir(parents=True, exist_ok=True)
         processed = 0
@@ -256,22 +254,28 @@ def analyze_video(video_path: str, frame_count: int, budget: RequestBudget, outp
             height, width = original.shape[:2]
             scale = min(1.0, 1280 / max(width, height))
             frame = cv2.resize(original, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else original
-            helmet_results = helmet_client.infer(frame, model_id=HELMET_MODEL)["predictions"]
-            motorcycles = [item for item in helmet_results if item.get("class") == "motorcyclist"]
-            helmets = [item for item in helmet_results if item.get("class") == "helmet"]
-            plates = [item for item in helmet_results if item.get("class") == "license_plate"]
-            faces = face_client.infer(frame, model_id=FACE_MODEL)["predictions"] if motorcycles else []
-            faces = rider_head_detections(faces)
-            helmet_groups = associate_objects(motorcycles, helmets)
-            face_groups = associate_objects(motorcycles, faces)
-            plate_groups = associate_objects(motorcycles, plates)
-            for index, motorcycle in enumerate(motorcycles):
-                flags, rider_count = classify_riders(face_groups[index], helmet_groups[index])
-                if not flags:
-                    continue
-                best_plate = max(plate_groups[index], key=lambda item: item.get("confidence", 0), default=None)
+            predictions = rider_client.infer(frame, model_id=RIDER_HELMET_PLATE_MODEL)["predictions"]
+            classes = [(item, normalized_class(item)) for item in predictions]
+            riders = [item for item, name in classes if name in {"rider", "motorcyclist"}]
+            without_helmet = [item for item, name in classes if name in {"without_helmet", "no_helmet", "nohelmet"}]
+            with_helmet = [item for item, name in classes if name in {"with_helmet", "helmet", "withhelmet"}]
+            plates = [item for item, name in classes if name in {"number_plate", "platenumber", "license_plate", "licence_plate"}]
+            helmet_statuses = [*without_helmet, *with_helmet]
+            helmet_groups = associate_objects(riders, helmet_statuses)
+            incidents = []
+            if riders:
+                for index, rider in enumerate(riders):
+                    status = max(helmet_groups[index], key=lambda item: item.get("confidence", 0), default=None)
+                    if status is None:
+                        status = nearest_detection(rider, helmet_statuses, maximum_gap=0.35)
+                    if status is not None and normalized_class(status) in {"without_helmet", "no_helmet", "nohelmet"}:
+                        incidents.append((rider, status))
+            else:
+                incidents.extend((item, item) for item in without_helmet)
+
+            for rider, status in incidents:
+                best_plate = nearest_detection(rider, plates)
                 plate_text, ocr_status = "", "not_detected"
-                original_plate = None
                 if best_plate is not None:
                     scaled_plate = {**best_plate, **{key: best_plate[key] / scale for key in ("x", "y", "width", "height")}}
                     left, top, right, bottom = box(scaled_plate, width, height)
@@ -283,12 +287,11 @@ def analyze_video(video_path: str, frame_count: int, budget: RequestBudget, outp
                             ocr_status = "read" if plate_text else "unreadable"
                         except (requests.RequestException, ValueError, RequestLimitReached):
                             ocr_status = "failed"
-                selected = [motorcycle, *helmet_groups[index], *face_groups[index], *plate_groups[index]]
-                original_predictions = [{**item, **{key: item[key] / scale for key in ("x", "y", "width", "height")}} for item in selected]
-                original_motorcycle = original_predictions[0]
+                original_predictions = [{**item, **{key: item[key] / scale for key in ("x", "y", "width", "height")}} for item in predictions]
+                original_rider = {**rider, **{key: rider[key] / scale for key in ("x", "y", "width", "height")}}
                 original_plate_prediction = ({**best_plate, **{key: best_plate[key] / scale for key in ("x", "y", "width", "height")}} if best_plate else None)
-                save_event(destination, original, original_motorcycle, original_predictions, original_plate_prediction,
-                           flags, rider_count, frame_number, fps, plate_text, ocr_status)
+                save_event(destination, original, original_rider, original_predictions, original_plate_prediction,
+                           ["possible_no_helmet"], 1, frame_number, fps, plate_text, ocr_status)
             processed += 1
             emit("PROGRESS", {"processed": processed, "total": len(frame_indices), "requests": budget.counts})
         return {"status": "completed", "processed": processed, "total": len(frame_indices), "requests": budget.counts}

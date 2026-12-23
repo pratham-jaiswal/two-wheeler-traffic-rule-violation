@@ -85,10 +85,29 @@
     .incident-heading h3 { margin: 0; font-size: 14px; font-weight: 650; }
     .incident-heading select { width: auto; min-height: 34px; padding: 5px 8px; font-size: 12px; }
     .event-list { display: grid; align-content: start; max-height: 570px; overflow: auto; }
-    .event { width: 100%; padding: 10px 8px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--ink); text-align: left; }
-    .event:hover, .event.active { background: var(--accent-soft); }
-    .event-title { display: block; font-size: 12px; font-weight: 650; }
-    .event-meta { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
+    .frame-group { border-bottom: 1px solid var(--line); }
+    .frame-header { display: grid; grid-template-columns: minmax(0, 1fr) 92px; gap: 8px; align-items: center; padding: 6px; border: 1px solid transparent; border-radius: 4px; }
+    .frame-group.selected .frame-header { border-color: var(--accent); background: var(--accent-soft); }
+    .frame-toggle { display: grid; grid-template-columns: minmax(0, 1fr) 16px; grid-template-rows: auto auto; align-items: center; min-width: 0; min-height: 44px; padding: 6px 8px; border: 0; background: transparent; color: var(--ink); text-align: left; }
+    .frame-toggle:hover, .frame-group.expanded .frame-toggle { background: var(--accent-soft); }
+    .frame-title, .frame-meta { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .frame-title { font-size: 12px; font-weight: 650; }
+    .frame-meta { margin-top: 2px; color: var(--muted); font-size: 11px; }
+    .frame-indicator { grid-column: 2; grid-row: 1 / 3; justify-self: center; color: var(--accent); font-size: 17px; font-weight: 700; }
+    .frame-preview { width: 92px; height: 56px; padding: 2px; overflow: hidden; border: 1px solid var(--line); background: var(--surface); }
+    .frame-group.selected .frame-preview { border-color: var(--accent); }
+    .frame-preview img { display: block; width: 100%; height: 100%; object-fit: cover; }
+    .frame-crops { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px; padding: 0 0 10px; }
+    .frame-detection { min-width: 0; padding: 5px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); text-align: left; }
+    .frame-detection:hover, .frame-detection.active { border-color: var(--accent); background: var(--accent-soft); }
+    .frame-detection img { display: block; width: 100%; height: 72px; object-fit: contain; background: #dfe3e0; }
+    .frame-detection span { display: block; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+    .frame-dialog { width: min(94vw, 1280px); max-width: none; max-height: 92vh; padding: 16px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); }
+    .frame-dialog::backdrop { background: rgb(18 24 22 / 78%); }
+    .frame-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
+    .frame-dialog-head h2 { margin: 0; font-size: 17px; }
+    .frame-dialog-head p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+    .frame-dialog-image { display: block; max-width: 100%; max-height: calc(92vh - 92px); width: auto; height: auto; margin: auto; object-fit: contain; }
     .empty { min-height: 260px; display: grid; align-content: center; justify-items: center; padding: 24px; border: 1px dashed #aeb9b3; color: var(--muted); text-align: center; }
     .empty strong { color: var(--ink); font-size: 15px; font-weight: 650; }
     .empty p { max-width: 38ch; margin: 6px 0 0; font-size: 13px; }
@@ -122,7 +141,7 @@
       .setup-column { padding: 0 0 20px; border-right: 0; border-bottom: 1px solid var(--line); }
       .recent { margin-top: 20px; }
       .review-layout { grid-template-columns: minmax(0, 1fr); }
-      .event-list { max-height: 230px; }
+      .event-list { max-height: 320px; }
     }
     @media (max-width: 480px) {
       .page-heading h1 { font-size: 23px; }
@@ -207,6 +226,7 @@
               <h3 id="detail-title"></h3>
               <p class="detail-meta" id="detail-meta"></p>
               <div class="evidence"><img id="evidence-image" alt="Selected incident evidence"></div>
+              <div id="incident-controls">
               <div class="evidence-actions">
                 <button class="secondary active" type="button" data-image="annotated.jpg">Annotated</button>
                 <button class="secondary" type="button" data-image="original.jpg">Original crop</button>
@@ -230,17 +250,27 @@
                 <button class="primary" type="submit">Save review</button>
               </form>
               <p class="error review-message" id="review-message" role="status"></p>
+              </div>
             </div>
+            <p class="notice hidden" id="frame-selection-note">Full frame selected. Expand a frame to choose a rider crop.</p>
           </section>
         </div>
       </section>
     </div>
   </main>
+  <dialog class="frame-dialog" id="frame-dialog" aria-labelledby="frame-dialog-title">
+    <div class="frame-dialog-head">
+      <div><h2 id="frame-dialog-title">Full-frame image</h2><p id="frame-dialog-meta"></p></div>
+      <button class="secondary" id="frame-dialog-close" type="button">Close</button>
+    </div>
+    <img class="frame-dialog-image" id="frame-dialog-image" alt="Annotated video frame">
+  </dialog>
   <script>
-    const state = { jobs: [], job: null, event: null, image: 'annotated.jpg', reviewDirty: false, reviewEventId: null };
+    const state = { jobs: [], job: null, event: null, selectedFrameKey: null, image: 'annotated.jpg', reviewDirty: false, reviewEventId: null, expandedFrames: new Set() };
     const byId = id => document.getElementById(id);
     const title = value => String(value || '').replaceAll('_', ' ').replace(/\b\w/g, letter => letter.toUpperCase());
     const time = value => value == null ? 'Time unavailable' : `${Math.floor(value / 60)}:${String(Math.floor(value % 60)).padStart(2, '0')}`;
+    const frameKey = event => String(event.frame ?? event.video_time_seconds ?? event.id);
 
     async function request(url, options) {
       const response = await fetch(url, options);
@@ -299,29 +329,108 @@
         list.append(node('p', 'subtle', 'No incidents to show.'));
         return;
       }
+      const groups = new Map();
       filtered.forEach(event => {
-        const button = node('button', `event${state.event?.id === event.id ? ' active' : ''}`);
-        button.type = 'button';
-        button.append(node('span', 'event-title', event.violations.map(title).join(', ')), node('span', 'event-meta', `${time(event.video_time_seconds)} · ${title(event.review_status)}`));
-        button.addEventListener('click', () => {
-          state.event = event;
-          state.image = 'annotated.jpg';
-          state.reviewDirty = false;
-          state.reviewEventId = event.id;
-          renderEvents();
-          renderDetail();
-        });
-        list.append(button);
+        const key = frameKey(event);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(event);
       });
+      [...groups.entries()]
+        .sort((left, right) => (left[1][0].video_time_seconds ?? 0) - (right[1][0].video_time_seconds ?? 0))
+        .forEach(([key, frameEvents]) => {
+          const first = frameEvents[0];
+          const expanded = state.expandedFrames.has(key);
+          const group = node('section', `frame-group${expanded ? ' expanded' : ''}${state.selectedFrameKey === key ? ' selected' : ''}`);
+          const header = node('div', 'frame-header');
+          const toggle = node('button', 'frame-toggle');
+          toggle.type = 'button';
+          toggle.setAttribute('aria-expanded', String(expanded));
+          toggle.append(node('span', 'frame-title', time(first.video_time_seconds)), node('span', 'frame-meta', `${frameEvents.length} rider crop${frameEvents.length === 1 ? '' : 's'}`), node('span', 'frame-indicator', expanded ? '-' : '+'));
+          toggle.addEventListener('click', () => {
+            state.selectedFrameKey = key;
+            state.event = null;
+            state.image = 'annotated.jpg';
+            state.reviewDirty = false;
+            if (state.expandedFrames.has(key)) state.expandedFrames.delete(key);
+            else state.expandedFrames.add(key);
+            renderEvents();
+            renderDetail();
+          });
+          const preview = node('button', 'frame-preview');
+          preview.type = 'button';
+          preview.setAttribute('aria-label', `Open full image at ${time(first.video_time_seconds)}`);
+          const previewImage = node('img');
+          previewImage.alt = '';
+          previewImage.loading = 'lazy';
+          previewImage.src = `/api/jobs/${state.job.id}/events/${first.id}/annotated.jpg`;
+          preview.append(previewImage);
+          preview.addEventListener('click', () => {
+            state.selectedFrameKey = key;
+            state.event = null;
+            state.image = 'annotated.jpg';
+            state.reviewDirty = false;
+            renderEvents();
+            renderDetail();
+            openFramePreview(first);
+          });
+          header.append(toggle, preview);
+          group.append(header);
+          if (expanded) {
+            const crops = node('div', 'frame-crops');
+            frameEvents.forEach(event => {
+              const detection = node('button', `frame-detection${state.event?.id === event.id ? ' active' : ''}`);
+              detection.type = 'button';
+              const crop = node('img');
+              crop.alt = '';
+              crop.loading = 'lazy';
+              crop.src = `/api/jobs/${state.job.id}/events/${event.id}/original.jpg`;
+              detection.append(crop, node('span', '', event.violations.map(title).join(', ')));
+              detection.addEventListener('click', () => {
+                state.selectedFrameKey = key;
+                state.event = event;
+                state.image = 'original.jpg';
+                state.reviewDirty = false;
+                state.reviewEventId = event.id;
+                renderEvents();
+                renderDetail();
+              });
+              crops.append(detection);
+            });
+            group.append(crops);
+          }
+          list.append(group);
+        });
+    }
+
+    function openFramePreview(event) {
+      byId('frame-dialog-title').textContent = 'Full-frame image';
+      byId('frame-dialog-meta').textContent = `${time(event.video_time_seconds)} · ${state.job.video}`;
+      byId('frame-dialog-image').src = `/api/jobs/${state.job.id}/events/${event.id}/annotated.jpg`;
+      byId('frame-dialog').showModal();
     }
 
     function renderDetail() {
       const event = state.event;
-      byId('empty-detail').classList.toggle('hidden', !!event);
-      byId('detail').classList.toggle('hidden', !event);
-      if (!event || !state.job) return;
-      byId('detail-title').textContent = event.violations.map(title).join(', ');
-      byId('detail-meta').textContent = `${time(event.video_time_seconds)} · Frame ${event.frame} · OCR ${title(event.ocr_status)}`;
+      const selectedFrameEvents = state.job?.events.filter(item => frameKey(item) === state.selectedFrameKey) || [];
+      const frameEvent = selectedFrameEvents[0];
+      const showingFrame = !event && !!frameEvent;
+      const hasSelection = !!event || showingFrame;
+      byId('empty-detail').classList.toggle('hidden', hasSelection);
+      byId('detail').classList.toggle('hidden', !hasSelection);
+      byId('incident-controls').classList.toggle('hidden', !event);
+      byId('frame-selection-note').classList.toggle('hidden', !showingFrame);
+      if (!hasSelection || !state.job) return;
+      const selected = event || frameEvent;
+      byId('detail-title').textContent = event ? event.violations.map(title).join(', ') : 'Full-frame evidence';
+      byId('detail-meta').textContent = event
+        ? `${time(event.video_time_seconds)} · OCR ${title(event.ocr_status)}`
+        : `${time(frameEvent.video_time_seconds)} · ${selectedFrameEvents.length} rider crop${selectedFrameEvents.length === 1 ? '' : 's'}`;
+      if (showingFrame) {
+        const frameImage = `/api/jobs/${state.job.id}/events/${frameEvent.id}/annotated.jpg`;
+        byId('evidence-image').alt = `Annotated full-frame evidence at ${time(frameEvent.video_time_seconds)}`;
+        if (!byId('evidence-image').src.endsWith(frameImage)) byId('evidence-image').src = frameImage;
+        return;
+      }
       const plateAvailable = event.plate_image_available ?? event.ocr_status !== 'not_detected';
       const enhancedAvailable = event.plate_enhanced_available ?? false;
       let ocrResult = event.plate_text ? `Recognized text: ${event.plate_text}` : 'No text recognized.';
@@ -340,12 +449,20 @@
         button.disabled = (button.dataset.image === 'plate.jpg' && !plateAvailable) || (button.dataset.image === 'plate_enhanced.jpg' && !enhancedAvailable);
       });
       const imageUrl = `/api/jobs/${state.job.id}/events/${event.id}/${state.image}`;
+      byId('evidence-image').alt = state.image === 'original.jpg' ? 'Cropped rider evidence' : 'Selected incident evidence';
       if (!byId('evidence-image').src.endsWith(imageUrl)) byId('evidence-image').src = imageUrl;
     }
 
     async function selectJob(id) {
+      const previousJobId = state.job?.id;
       const job = await request(`/api/jobs/${id}`);
       state.job = job;
+      if (previousJobId !== id) {
+        state.event = null;
+        state.selectedFrameKey = null;
+        state.expandedFrames.clear();
+        state.reviewDirty = false;
+      }
       if (state.event) state.event = job.events.find(event => event.id === state.event.id) || null;
       byId('analysis-title').textContent = job.video;
       byId('analysis-subtitle').textContent = new Date(job.created_at).toLocaleString();
@@ -412,6 +529,10 @@
     });
 
     byId('filter').addEventListener('change', renderEvents);
+    byId('frame-dialog-close').addEventListener('click', () => byId('frame-dialog').close());
+    byId('frame-dialog').addEventListener('click', event => {
+      if (event.target === byId('frame-dialog')) byId('frame-dialog').close();
+    });
     document.querySelectorAll('[data-image]').forEach(button => button.addEventListener('click', () => {
       state.image = button.dataset.image;
       renderDetail();
