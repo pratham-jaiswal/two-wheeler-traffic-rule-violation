@@ -19,18 +19,18 @@ Only flagged bikes are saved as incidents. No incident does not prove that a fra
 ## Process Flow
 
 ```mermaid
-%%{init: {"look":"handDrawn","theme":"base","themeVariables":{"background":"#f1e7d4","primaryColor":"#fffaf0","primaryTextColor":"#2f2c27","primaryBorderColor":"#6b6256","lineColor":"#625a4e","secondaryColor":"#e9dcc6","tertiaryColor":"#efe5d2","fontFamily":"Trebuchet MS, Comic Sans MS, cursive"}}}%%
+%%{init: {"look":"handDrawn","theme":"base","themeVariables":{"primaryColor":"#fffaf0","primaryTextColor":"#2f2c27","primaryBorderColor":"#6b6256","lineColor":"#625a4e","secondaryColor":"#e9dcc6","tertiaryColor":"#efe5d2","fontFamily":"Trebuchet MS, Comic Sans MS, cursive"}}}%%
 flowchart TD
-    Input["Choose MP4<br/>Rear is the default view"] --> Sample["Sample and resize frames<br/>2 seconds or fixed count"]
-    Sample --> FullFrame["Full-frame bike and plate detection<br/>Roboflow"]
-    FullFrame --> BikeCrop["For each bike: crop and run<br/>direction + rider/helmet/plate models"]
-    BikeCrop --> Rules{"Any possible flag?<br/>No helmet, over 2 riders, or wrong way"}
-    Rules -->|Yes| Plate["Match plate<br/>Use crop first; full-frame only if unambiguous"]
-    Plate --> OCR["Optional OCR.Space<br/>Only with plate, key, and request budget"]
-    OCR --> Save["Save flagged evidence locally<br/>Frame, bike crop, metadata, available plate images"]
-    Save --> Review["Human review<br/>Correct plate text and export reviewed CSV"]
-    Rules -->|No| Skip["No event saved"]
-    Skip -. Continue to next bike or frame .-> Sample
+    Input["Choose video<br/>Rear is default"] --> Sample["Sample frames<br/>2 seconds or fixed count"]
+    Sample --> FullFrame["Find bikes + plates<br/>Roboflow"]
+    FullFrame --> BikeCrop["Crop each bike<br/>Direction + helmet + plate"]
+    BikeCrop --> Rules{"Possible violation?<br/>No helmet, 3+ riders, or wrong way"}
+    Rules -->|Yes| Plate["Match plate<br/>Crop first; unambiguous frame fallback"]
+    Plate --> OCR["Optional OCR<br/>Plate + key + budget"]
+    OCR --> Save["Save flagged event<br/>Frame, crop, metadata"]
+    Save --> Review["Review + correct<br/>Export reviewed CSV"]
+    Rules -->|No| Skip["No event"]
+    Skip -. Next bike or frame .-> Sample
     classDef stage fill:#fffaf0,stroke:#6b6256,color:#2f2c27,stroke-width:2px
     classDef decision fill:#e9dcc6,stroke:#a54331,color:#2f2c27,stroke-width:2px
     classDef skipped fill:#f1e7d4,stroke:#6b6256,color:#2f2c27,stroke-dasharray:4 3
