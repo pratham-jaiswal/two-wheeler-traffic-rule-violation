@@ -226,23 +226,43 @@ def plate_crop(frame: np.ndarray, prediction: dict, config: PlatePreprocessConfi
                  max(0, left - padding_x):min(width, right + padding_x)]
 
 
-def classify_helmet_statuses(predictions: list[dict]) -> tuple[list[str], int]:
+def helmet_status_boxes_overlap(first: dict, second: dict) -> bool:
+    overlap = max(intersection_fraction(first, second), intersection_fraction(second, first))
+    return overlap >= 0.6
+
+
+def group_overlapping_helmet_statuses(predictions: list[dict]) -> list[list[dict]]:
     groups: list[list[dict]] = []
     for prediction in sorted(predictions, key=lambda item: item.get("confidence", 0), reverse=True):
-        matching = next((group for group in groups if max(intersection_fraction(prediction, group[0]), intersection_fraction(group[0], prediction)) >= 0.6), None)
-        if matching is None:
+        matching_group = next(
+            (group for group in groups if helmet_status_boxes_overlap(prediction, group[0])),
+            None,
+        )
+        if matching_group is None:
             groups.append([prediction])
         else:
-            matching.append(prediction)
+            matching_group.append(prediction)
+    return groups
+
+
+def classify_helmet_status_group(group: list[dict]) -> str | None:
+    classes = {normalized_class(prediction) for prediction in group}
+    has_no_helmet = bool(classes & {"without_helmet", "no_helmet", "nohelmet"})
+    has_helmet = bool(classes & {"with_helmet", "helmet", "withhelmet"})
+    if has_no_helmet and has_helmet:
+        return "helmet_uncertain"
+    if has_no_helmet:
+        return "possible_no_helmet"
+    return None
+
+
+def classify_helmet_statuses(predictions: list[dict]) -> tuple[list[str], int]:
+    groups = group_overlapping_helmet_statuses(predictions)
     flags = []
     for group in groups:
-        classes = {normalized_class(item) for item in group}
-        uncovered = bool(classes & {"without_helmet", "no_helmet", "nohelmet"})
-        covered = bool(classes & {"with_helmet", "helmet", "withhelmet"})
-        if uncovered and covered and "helmet_uncertain" not in flags:
-            flags.append("helmet_uncertain")
-        elif uncovered and not covered and "possible_no_helmet" not in flags:
-            flags.append("possible_no_helmet")
+        flag = classify_helmet_status_group(group)
+        if flag and flag not in flags:
+            flags.append(flag)
     if len(groups) > 2:
         flags.append("possible_triple_riding")
     return flags, len(groups)
@@ -407,6 +427,190 @@ def save_event(output_dir: Path, frame: np.ndarray, subject: dict, predictions: 
     emit("EVENT", {"id": event_id, "violations": flags})
 
 
+@dataclass(frozen=True)
+class MotorcycleCrop:
+    image: np.ndarray
+    left: int
+    top: int
+    scale_x: float
+    scale_y: float
+
+
+@dataclass(frozen=True)
+class VideoAnalysisContext:
+    rider_client: InferenceHTTPClient
+    direction_client: InferenceHTTPClient
+    expected_direction: str | None
+    ocr_key: str | None
+    budget: RequestBudget
+    destination: Path
+    fps: float
+    sample_count: int
+
+
+def emit_progress(processed: int, context: VideoAnalysisContext, stage: str, **details):
+    progress = {
+        "processed": processed,
+        "total": context.sample_count,
+        "requests": context.budget.counts,
+        "stage": stage,
+    }
+    progress.update(details)
+    emit("PROGRESS", progress)
+
+
+def read_sampled_frame(capture: cv2.VideoCapture, frame_number: int) -> tuple[np.ndarray, np.ndarray]:
+    capture.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
+    success, original = capture.read()
+    if not success:
+        raise ValueError("A selected video frame could not be read")
+    height, width = original.shape[:2]
+    scale = min(1.0, 1280 / max(width, height))
+    inference_frame = cv2.resize(original, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else original
+    return original, inference_frame
+
+
+def detect_frame_motorcycles(inference_frame: np.ndarray, original: np.ndarray,
+                             client: InferenceHTTPClient) -> tuple[list[dict], list[dict], list[list[dict]]]:
+    height, width = original.shape[:2]
+    predictions = filter_predictions(client.infer(inference_frame, model_id=MOTORCYCLE_MODEL)["predictions"])
+    original_predictions = [
+        crop_prediction_to_frame(item, 0, 0, width / inference_frame.shape[1], height / inference_frame.shape[0])
+        for item in predictions
+    ]
+    motorcycles = [item for item in original_predictions if normalized_class(item) in {"motorcyclist", "motorcycle", "bike"}]
+    plates = [item for item in original_predictions if normalized_class(item) in PLATE_CLASSES]
+    return original_predictions, motorcycles, associate_plates(motorcycles, plates)
+
+
+def create_motorcycle_crop(frame: np.ndarray, motorcycle: dict) -> MotorcycleCrop | None:
+    height, width = frame.shape[:2]
+    left, top, right, bottom = box(motorcycle, width, height)
+    if right <= left or bottom <= top:
+        return None
+    padding_x = round((right - left) * 0.1)
+    padding_y = round((bottom - top) * 0.1)
+    crop_left, crop_top = max(0, left - padding_x), max(0, top - padding_y)
+    crop_right, crop_bottom = min(width, right + padding_x), min(height, bottom + padding_y)
+    crop = frame[crop_top:crop_bottom, crop_left:crop_right]
+    scale = min(1.0, 1280 / max(crop.shape[:2]))
+    crop_input = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else crop
+    return MotorcycleCrop(
+        crop_input,
+        crop_left,
+        crop_top,
+        crop.shape[1] / crop_input.shape[1],
+        crop.shape[0] / crop_input.shape[0],
+    )
+
+
+def map_crop_predictions(predictions: list[dict], crop: MotorcycleCrop) -> list[dict]:
+    return [crop_prediction_to_frame(item, crop.left, crop.top, crop.scale_x, crop.scale_y) for item in predictions]
+
+
+def analyze_direction_crop(crop: MotorcycleCrop, motorcycle_index: int, motorcycle_count: int,
+                           processed: int, context: VideoAnalysisContext) -> tuple[str, bool, list[dict]]:
+    if context.expected_direction is None:
+        return "uncertain", False, []
+    emit_progress(processed, context, "checking_direction", current_bike=motorcycle_index + 1,
+                  total_bikes=motorcycle_count)
+    predictions = filter_direction_predictions(
+        context.direction_client.infer(crop.image, model_id=LANE_DIRECTION_MODEL)["predictions"]
+    )
+    mapped_predictions = map_crop_predictions(predictions, crop)
+    direction, wrong_way = classify_direction(mapped_predictions, context.expected_direction)
+    return direction, wrong_way, mapped_predictions
+
+
+def analyze_rider_crop(crop: MotorcycleCrop, motorcycles: list[dict], motorcycle_index: int,
+                       context: VideoAnalysisContext) -> tuple[list[dict], list[dict], list[str], int | None]:
+    predictions = filter_predictions(
+        context.rider_client.infer(crop.image, model_id=RIDER_HELMET_PLATE_MODEL)["predictions"]
+    )
+    mapped_predictions = map_crop_predictions(predictions, crop)
+    owned_predictions = associate_objects(motorcycles, mapped_predictions)[motorcycle_index]
+    helmet_statuses = [
+        item for item in owned_predictions
+        if normalized_class(item) in {"with_helmet", "without_helmet", "helmet", "withhelmet", "no_helmet", "nohelmet"}
+    ]
+    flags, rider_count = classify_helmet_statuses(helmet_statuses) if helmet_statuses else ([], None)
+    return mapped_predictions, owned_predictions, flags, rider_count
+
+
+def analyze_associated_plate(frame: np.ndarray, mapped_predictions: list[dict], motorcycles: list[dict],
+                             full_plate_group: list[dict], motorcycle_index: int, motorcycle_count: int,
+                             processed: int, context: VideoAnalysisContext) -> tuple[dict | None, str | None, str, str]:
+    crop_plate_group = associate_plates(
+        motorcycles,
+        [item for item in mapped_predictions if normalized_class(item) in PLATE_CLASSES],
+    )[motorcycle_index]
+    plates = crop_plate_group or full_plate_group
+    best_plate = max(plates, key=lambda item: item.get("confidence", 0), default=None)
+    if best_plate is None:
+        return None, None, "", "not_detected"
+
+    plate_source = "bike_crop" if crop_plate_group else "full_frame"
+    plate_image = plate_crop(frame, best_plate)
+    plate_text = ""
+    ocr_status = "unavailable"
+    has_ocr_budget = context.budget.ocr_limit is None or context.budget.counts["ocr"] < context.budget.ocr_limit
+    if plate_image.size and context.ocr_key and has_ocr_budget:
+        emit_progress(processed, context, "reading_plate", current_bike=motorcycle_index + 1,
+                      total_bikes=motorcycle_count)
+        try:
+            plate_text = read_plate(plate_image, context.ocr_key, context.budget)
+            ocr_status = "read" if plate_text else "unreadable"
+        except (requests.RequestException, ValueError, RequestLimitReached):
+            ocr_status = "failed"
+    return best_plate, plate_source, plate_text, ocr_status
+
+
+def process_motorcycle(frame: np.ndarray, motorcycle: dict, motorcycle_index: int, motorcycles: list[dict],
+                       full_plate_group: list[dict], frame_number: int, processed: int,
+                       original_predictions: list[dict], context: VideoAnalysisContext):
+    crop = create_motorcycle_crop(frame, motorcycle)
+    if crop is None:
+        return
+    direction, wrong_way, direction_predictions = analyze_direction_crop(
+        crop, motorcycle_index, len(motorcycles), processed, context
+    )
+    mapped_predictions, owned_predictions, flags, rider_count = analyze_rider_crop(
+        crop, motorcycles, motorcycle_index, context
+    )
+    if wrong_way:
+        flags.append("possible_wrong_way")
+    if not flags:
+        return
+
+    plate, plate_source, plate_text, ocr_status = analyze_associated_plate(
+        frame, mapped_predictions, motorcycles, full_plate_group, motorcycle_index,
+        len(motorcycles), processed, context,
+    )
+    save_event(
+        context.destination, frame, motorcycle,
+        [*original_predictions, *owned_predictions, *direction_predictions], plate,
+        flags, rider_count, frame_number, context.fps, plate_text, ocr_status,
+        plate_source, direction, context.expected_direction,
+    )
+
+
+def process_sampled_frame(capture: cv2.VideoCapture, frame_number: int, processed: int,
+                          context: VideoAnalysisContext):
+    emit_progress(processed, context, "detecting_vehicles")
+    original, inference_frame = read_sampled_frame(capture, frame_number)
+    original_predictions, motorcycles, full_plate_groups = detect_frame_motorcycles(
+        inference_frame, original, context.rider_client
+    )
+    for motorcycle_index, motorcycle in enumerate(motorcycles):
+        emit_progress(processed, context, "analyzing_motorcycle", current_bike=motorcycle_index + 1,
+                      total_bikes=len(motorcycles))
+        process_motorcycle(
+            original, motorcycle, motorcycle_index, motorcycles, full_plate_groups[motorcycle_index],
+            frame_number, processed, original_predictions, context,
+        )
+    emit_progress(processed + 1, context, "frame_complete")
+
+
 def analyze_video(video_path: str, frame_count: int, budget: RequestBudget, output_dir: str | None = None,
                   frame_interval_seconds: float = 2.0, expected_direction: str | None = None):
     if expected_direction is not None and expected_direction not in {"front", "rear"}:
@@ -427,79 +631,14 @@ def analyze_video(video_path: str, frame_count: int, budget: RequestBudget, outp
         direction_client = create_client(roboflow_key, min(LANE_DIRECTION_CONFIDENCE.values()), 0.4) if expected_direction else rider_client
         destination = Path(output_dir) if output_dir else Path("Violations") / datetime.now().strftime("%d-%m-%Y") / uuid4().hex
         destination.mkdir(parents=True, exist_ok=True)
+        context = VideoAnalysisContext(
+            rider_client, direction_client, expected_direction, ocr_key, budget,
+            destination, fps, len(frame_indices),
+        )
         processed = 0
-        for frame_number in frame_indices:
-            emit("PROGRESS", {"processed": processed, "total": len(frame_indices), "requests": budget.counts, "stage": "detecting_vehicles"})
-            capture.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
-            success, original = capture.read()
-            if not success:
-                raise ValueError("A selected video frame could not be read")
-            height, width = original.shape[:2]
-            scale = min(1.0, 1280 / max(width, height))
-            frame = cv2.resize(original, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else original
-            full_predictions = filter_predictions(rider_client.infer(frame, model_id=MOTORCYCLE_MODEL)["predictions"])
-            original_predictions = [crop_prediction_to_frame(item, 0, 0, width / frame.shape[1], height / frame.shape[0]) for item in full_predictions]
-            motorcycles = [item for item in original_predictions if normalized_class(item) in {"motorcyclist", "motorcycle", "bike"}]
-            full_plates = [item for item in original_predictions if normalized_class(item) in PLATE_CLASSES]
-            full_plate_groups = associate_plates(motorcycles, full_plates)
-
-            for index, motorcycle in enumerate(motorcycles):
-                emit("PROGRESS", {"processed": processed, "total": len(frame_indices), "requests": budget.counts, "stage": "analyzing_motorcycle", "current_bike": index + 1, "total_bikes": len(motorcycles)})
-                left, top, right, bottom = box(motorcycle, width, height)
-                if right <= left or bottom <= top:
-                    continue
-                padding_x = round((right - left) * 0.1)
-                padding_y = round((bottom - top) * 0.1)
-                crop_left, crop_top = max(0, left - padding_x), max(0, top - padding_y)
-                crop_right, crop_bottom = min(width, right + padding_x), min(height, bottom + padding_y)
-                crop = original[crop_top:crop_bottom, crop_left:crop_right]
-                crop_scale = min(1.0, 1280 / max(crop.shape[:2]))
-                crop_input = cv2.resize(crop, None, fx=crop_scale, fy=crop_scale, interpolation=cv2.INTER_AREA) if crop_scale < 1 else crop
-                direction = "uncertain"
-                wrong_way = False
-                direction_predictions = []
-                if expected_direction:
-                    emit("PROGRESS", {"processed": processed, "total": len(frame_indices), "requests": budget.counts, "stage": "checking_direction", "current_bike": index + 1, "total_bikes": len(motorcycles)})
-                    direction_predictions = filter_direction_predictions(
-                        direction_client.infer(crop_input, model_id=LANE_DIRECTION_MODEL)["predictions"]
-                    )
-                    direction_predictions = [
-                        crop_prediction_to_frame(item, crop_left, crop_top,
-                                                 crop.shape[1] / crop_input.shape[1],
-                                                 crop.shape[0] / crop_input.shape[0])
-                        for item in direction_predictions
-                    ]
-                    direction, wrong_way = classify_direction(direction_predictions, expected_direction)
-                crop_predictions = filter_predictions(rider_client.infer(crop_input, model_id=RIDER_HELMET_PLATE_MODEL)["predictions"])
-                mapped = [crop_prediction_to_frame(item, crop_left, crop_top, crop.shape[1] / crop_input.shape[1], crop.shape[0] / crop_input.shape[0]) for item in crop_predictions]
-                owned = [item for group_index, group in enumerate(associate_objects(motorcycles, mapped)) if group_index == index for item in group]
-                statuses = [item for item in owned if normalized_class(item) in {"with_helmet", "without_helmet", "helmet", "withhelmet", "no_helmet", "nohelmet"}]
-                flags, rider_count = classify_helmet_statuses(statuses) if statuses else ([], None)
-                if wrong_way:
-                    flags.append("possible_wrong_way")
-                if not flags:
-                    continue
-                crop_plates = [item for item in mapped if normalized_class(item) in PLATE_CLASSES]
-                crop_plate_group = associate_plates(motorcycles, crop_plates)[index]
-                plates = crop_plate_group or full_plate_groups[index]
-                best_plate = max(plates, key=lambda item: item.get("confidence", 0), default=None)
-                plate_source = ("bike_crop" if crop_plate_group else "full_frame") if best_plate is not None else None
-                plate_text, ocr_status = "", "not_detected"
-                if best_plate is not None:
-                    original_plate = plate_crop(original, best_plate)
-                    ocr_status = "unavailable"
-                    if original_plate.size and ocr_key and (budget.ocr_limit is None or budget.counts["ocr"] < budget.ocr_limit):
-                        try:
-                            emit("PROGRESS", {"processed": processed, "total": len(frame_indices), "requests": budget.counts, "stage": "reading_plate", "current_bike": index + 1, "total_bikes": len(motorcycles)})
-                            plate_text = read_plate(original_plate, ocr_key, budget)
-                            ocr_status = "read" if plate_text else "unreadable"
-                        except (requests.RequestException, ValueError, RequestLimitReached):
-                            ocr_status = "failed"
-                save_event(destination, original, motorcycle, [*original_predictions, *owned, *direction_predictions], best_plate,
-                           flags, rider_count, frame_number, fps, plate_text, ocr_status, plate_source,
-                           direction, expected_direction)
+        for processed, frame_number in enumerate(frame_indices):
+            process_sampled_frame(capture, frame_number, processed, context)
             processed += 1
-            emit("PROGRESS", {"processed": processed, "total": len(frame_indices), "requests": budget.counts, "stage": "frame_complete"})
         return {"status": "completed", "processed": processed, "total": len(frame_indices), "requests": budget.counts}
     finally:
         capture.release()
