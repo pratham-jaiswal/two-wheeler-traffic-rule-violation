@@ -1,3 +1,9 @@
+[![Code Quality](https://img.shields.io/codefactor/grade/github/pratham-jaiswal/two-wheeler-traffic-rule-violation?style=flat&label=Code%20Quality&labelColor=%23201f31)](https://www.codefactor.io/repository/github/pratham-jaiswal/two-wheeler-traffic-rule-violation)
+[![GitHub License](https://img.shields.io/github/license/pratham-jaiswal/two-wheeler-traffic-rule-violation?style=flat&label=License&labelColor=%23201f31)](LICENSE)
+![Python](https://img.shields.io/badge/Python-3.14%2B-3776AB?style=flat&logo=python&logoColor=white)
+![App Version](https://img.shields.io/badge/App%20Version-v2-555?style=flat)
+[![Support on Patreon](https://img.shields.io/badge/Support-Patreon-FF424D?style=flat&logo=patreon&logoColor=white)](https://www.patreon.com/collection/1819237)
+
 # Roadview: Two-Wheeler Traffic Review
 
 Roadview analyzes sampled frames from recorded two-wheeler videos and provides possible violations for human review. It does not issue fines or identify vehicle owners.
@@ -76,6 +82,10 @@ Frames are sent to Roboflow for inference. When OCR is enabled, plate crops may 
 
 Project code is licensed under [MIT](LICENSE). Third-party models and services have separate terms.
 
-For the v1 implementation, see the [v1-full branch](https://github.com/pratham-jaiswal/two-wheeler-traffic-rule-violation/tree/v1-full).
+For the previous implementation, see the [v1-full branch](https://github.com/pratham-jaiswal/two-wheeler-traffic-rule-violation/tree/v1-full).
 
-[Support the project](https://www.patreon.com/collection/1819237).
+## Support My Work
+
+If Roadview is useful in your work or studies, you can support its development with a one-time contribution through my [Patreon collection](https://www.patreon.com/collection/1819237). Thank you for supporting open-source work.
+
+<a href="https://www.patreon.com/collection/1819237"><img width="200" src="https://res.cloudinary.com/dhzmockpa/image/upload/v1745678642/PATREON_Lockup_Horizontal_BLACK_RGB_rgl86v.svg" alt="Support My Work on Patreon" /></a>
