@@ -19,7 +19,7 @@ Only flagged bikes are saved as incidents. No incident does not prove that a fra
 ## Process Flow
 
 ```mermaid
-%%{init: {"look":"handDrawn","theme":"base","themeVariables":{"primaryColor":"#fffaf0","primaryTextColor":"#2f2c27","primaryBorderColor":"#6b6256","lineColor":"#625a4e","secondaryColor":"#e9dcc6","tertiaryColor":"#efe5d2","fontFamily":"Trebuchet MS, Comic Sans MS, cursive"}}}%%
+%%{init: {"look":"handDrawn","theme":"base","themeVariables":{"background":"transparent","primaryColor":"#fffaf0","primaryTextColor":"#2f2c27","primaryBorderColor":"#6b6256","lineColor":"#625a4e","secondaryColor":"#e9dcc6","tertiaryColor":"#efe5d2","fontFamily":"Trebuchet MS, Comic Sans MS, cursive"}}}%%
 flowchart TD
     Input["Choose video<br/>Rear is default"] --> Sample["Sample frames<br/>2 seconds or fixed count"]
     Sample --> FullFrame["Find bikes + plates<br/>Roboflow"]
