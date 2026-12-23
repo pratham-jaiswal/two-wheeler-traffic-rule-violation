@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Literal, TypedDict
 from uuid import uuid4
 
 import cv2
@@ -19,12 +21,63 @@ from inference_sdk.http.utils import executors as inference_executors
 
 
 RIDER_HELMET_PLATE_MODEL = "helmet-rider-anpr-detection/12"
+MOTORCYCLE_MODEL = "helmet-detection-project/13"
+PLATE_CLASSES = {"number_plate", "platenumber", "license_plate", "licence_plate"}
+PLATE_CONFIDENCE = 0.2
+OTHER_CONFIDENCE = 0.4
 ROBOFLOW_URL = "https://detect.roboflow.com"
 OCR_URL = "https://api.ocr.space/parse/image"
 
 
 class RequestLimitReached(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class PlatePreprocessConfig:
+    padding_fraction: float = 0.08
+    minimum_padding_pixels: int = 1
+    low_resolution_width: int = 160
+    low_resolution_height: int = 48
+    blurry_variance_threshold: float = 50.0
+    bright_clip_value: int = 250
+    overexposed_fraction: float = 0.95
+    target_height: int = 96
+    max_upscale: float = 2.0
+    max_dimension: int = 1600
+    ocr_clahe: bool = False
+    preview_clahe: bool = True
+    clahe_clip_limit: float = 1.5
+    clahe_tile_grid: tuple[int, int] = (8, 8)
+    max_upload_bytes: int = 1_000_000
+    png_compression: int = 3
+    upload_resize_factor: float = 0.9
+
+    def __post_init__(self):
+        if not (0 <= self.padding_fraction <= 0.5 and self.minimum_padding_pixels >= 0):
+            raise ValueError("Invalid plate padding settings")
+        if not (self.low_resolution_width > 0 and self.low_resolution_height > 0 and self.blurry_variance_threshold >= 0):
+            raise ValueError("Invalid plate quality settings")
+        if not (0 <= self.bright_clip_value <= 255 and 0 <= self.overexposed_fraction <= 1):
+            raise ValueError("Invalid plate exposure settings")
+        if not (self.target_height > 0 and self.max_upscale >= 1 and self.max_dimension > 0):
+            raise ValueError("Invalid plate resizing settings")
+        if not (0 < self.clahe_clip_limit <= 1.5 and all(value > 0 for value in self.clahe_tile_grid)):
+            raise ValueError("Invalid plate contrast settings")
+        if not (self.max_upload_bytes > 0 and 0 <= self.png_compression <= 9 and 0 < self.upload_resize_factor < 1):
+            raise ValueError("Invalid OCR upload settings")
+
+
+class PlateQuality(TypedDict):
+    quality_status: Literal["ok", "low_res", "blurry", "overexposed"]
+    original_width: int
+    original_height: int
+    laplacian_variance: float
+    bright_clipping_ratio: float
+    applied_steps: list[str]
+
+
+DEFAULT_PLATE_PREPROCESS_CONFIG = PlatePreprocessConfig()
 
 
 @dataclass
@@ -56,10 +109,19 @@ class BudgetedSession(requests.Session):
         return super().send(request, **kwargs)
 
 
-def sample_frame_indices(total_frames: int, frame_count: int) -> list[int]:
+def sample_frame_indices(total_frames: int, frame_count: int, fps: float | None = None,
+                         interval_seconds: float = 2.0) -> list[int]:
     if total_frames <= 0 or frame_count < 0:
         raise ValueError("Video frame count must be positive and requested frame count cannot be negative")
-    count = total_frames if frame_count == 0 else min(total_frames, frame_count)
+    if frame_count == 0:
+        if fps is None or not math.isfinite(fps) or fps <= 0:
+            raise ValueError("A valid video frame rate is required for interval sampling")
+        if not math.isfinite(interval_seconds) or interval_seconds <= 0:
+            raise ValueError("Frame interval must be a positive finite number")
+        if interval_seconds >= total_frames / fps:
+            return [0]
+        return list(range(0, total_frames, max(1, round(fps * interval_seconds))))
+    count = min(total_frames, frame_count)
     if count == 1:
         return [0]
     return [index * (total_frames - 1) // (count - 1) for index in range(count)]
@@ -75,6 +137,16 @@ def box(prediction: dict, width: int, height: int) -> tuple[int, int, int, int]:
         max(0, min(width, int(center_x + half_width))),
         max(0, min(height, int(center_y + half_height))),
     )
+
+
+def crop_prediction_to_frame(prediction: dict, left: int, top: int, scale_x: float, scale_y: float) -> dict:
+    return {
+        **prediction,
+        "x": left + prediction["x"] * scale_x,
+        "y": top + prediction["y"] * scale_y,
+        "width": prediction["width"] * scale_x,
+        "height": prediction["height"] * scale_y,
+    }
 
 
 def intersection_fraction(subject: dict, other: dict) -> float:
@@ -100,51 +172,130 @@ def associate_objects(motorcycles: list[dict], objects: list[dict]) -> list[list
     return associations
 
 
+def associate_plates(motorcycles: list[dict], plates: list[dict]) -> list[list[dict]]:
+    associations = [[] for _ in motorcycles]
+    for plate in plates:
+        candidates = sorted(
+            ((intersection_fraction(plate, motorcycle), index) for index, motorcycle in enumerate(motorcycles)),
+            reverse=True,
+        )
+        if not candidates or candidates[0][0] < 0.5:
+            continue
+        if len(candidates) > 1 and candidates[1][0] >= 0.5 and candidates[0][0] - candidates[1][0] < 0.15:
+            continue
+        associations[candidates[0][1]].append(plate)
+    return associations
+
+
 def normalized_class(prediction: dict) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(prediction.get("class", "")).casefold()).strip("_")
 
 
-def nearest_detection(subject: dict, candidates: list[dict], maximum_gap: float = 1.5) -> dict | None:
-    subject_left = subject["x"] - subject["width"] / 2
-    subject_top = subject["y"] - subject["height"] / 2
-    subject_right = subject["x"] + subject["width"] / 2
-    subject_bottom = subject["y"] + subject["height"] / 2
-    scale = max(1.0, float(np.hypot(subject["width"], subject["height"])))
-    ranked = []
-    for candidate in candidates:
-        candidate_left = candidate["x"] - candidate["width"] / 2
-        candidate_top = candidate["y"] - candidate["height"] / 2
-        candidate_right = candidate["x"] + candidate["width"] / 2
-        candidate_bottom = candidate["y"] + candidate["height"] / 2
-        gap_x = max(subject_left - candidate_right, candidate_left - subject_right, 0)
-        gap_y = max(subject_top - candidate_bottom, candidate_top - subject_bottom, 0)
-        distance = float(np.hypot(gap_x, gap_y)) / scale
-        ranked.append((distance, -float(candidate.get("confidence", 0)), candidate))
-    if not ranked:
-        return None
-    distance, _, candidate = min(ranked, key=lambda item: (item[0], item[1]))
-    return candidate if distance <= maximum_gap else None
+def filter_predictions(predictions: list[dict]) -> list[dict]:
+    return [item for item in predictions if item.get("confidence", 0) >= (
+        PLATE_CONFIDENCE if normalized_class(item) in PLATE_CLASSES else OTHER_CONFIDENCE
+    )]
 
 
-def enhance_plate(image: np.ndarray) -> np.ndarray:
+def plate_crop(frame: np.ndarray, prediction: dict, config: PlatePreprocessConfig = DEFAULT_PLATE_PREPROCESS_CONFIG) -> np.ndarray:
+    height, width = frame.shape[:2]
+    left, top, right, bottom = box(prediction, width, height)
+    if right <= left or bottom <= top:
+        return frame[0:0, 0:0]
+    padding_x = max(config.minimum_padding_pixels, round((right - left) * config.padding_fraction))
+    padding_y = max(config.minimum_padding_pixels, round((bottom - top) * config.padding_fraction))
+    return frame[max(0, top - padding_y):min(height, bottom + padding_y),
+                 max(0, left - padding_x):min(width, right + padding_x)]
+
+
+def classify_helmet_statuses(predictions: list[dict]) -> tuple[list[str], int]:
+    groups: list[list[dict]] = []
+    for prediction in sorted(predictions, key=lambda item: item.get("confidence", 0), reverse=True):
+        matching = next((group for group in groups if max(intersection_fraction(prediction, group[0]), intersection_fraction(group[0], prediction)) >= 0.6), None)
+        if matching is None:
+            groups.append([prediction])
+        else:
+            matching.append(prediction)
+    flags = []
+    for group in groups:
+        classes = {normalized_class(item) for item in group}
+        uncovered = bool(classes & {"without_helmet", "no_helmet", "nohelmet"})
+        covered = bool(classes & {"with_helmet", "helmet", "withhelmet"})
+        if uncovered and covered and "helmet_uncertain" not in flags:
+            flags.append("helmet_uncertain")
+        elif uncovered and not covered and "possible_no_helmet" not in flags:
+            flags.append("possible_no_helmet")
+    if len(groups) > 2:
+        flags.append("possible_triple_riding")
+    return flags, len(groups)
+
+
+def prepare_plate_for_ocr(image: np.ndarray, config: PlatePreprocessConfig = DEFAULT_PLATE_PREPROCESS_CONFIG) -> tuple[np.ndarray, PlateQuality, bytes]:
     if image.size == 0:
         raise ValueError("Empty plate crop")
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    scale = min(4.0, max(1.0, 720 / max(1, gray.shape[1])))
-    if scale > 1:
-        gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    gray = cv2.bilateralFilter(gray, 5, 35, 35)
-    gray = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8)).apply(gray)
-    softened = cv2.GaussianBlur(gray, (0, 0), 1.1)
-    return cv2.addWeighted(gray, 1.5, softened, -0.5, 0)
+    if image.dtype != np.uint8:
+        raise ValueError("Plate crop must contain 8-bit pixels")
+    if image.ndim == 2:
+        gray = image.copy()
+    elif image.ndim == 3 and image.shape[2] == 3:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    else:
+        raise ValueError("Plate crop must be grayscale or BGR")
+    height, width = gray.shape
+    blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    clipping_ratio = float(np.count_nonzero(gray >= config.bright_clip_value) / gray.size)
+    if clipping_ratio >= config.overexposed_fraction:
+        quality_status = "overexposed"
+    elif width < config.low_resolution_width or height < config.low_resolution_height:
+        quality_status = "low_res"
+    elif blur_score < config.blurry_variance_threshold:
+        quality_status = "blurry"
+    else:
+        quality_status = "ok"
+    steps = ["grayscale"]
+    scale = min(config.max_upscale, config.max_dimension / max(height, width), max(1.0, config.target_height / height))
+    if scale != 1:
+        interpolation = cv2.INTER_LINEAR if scale > 1 else cv2.INTER_AREA
+        dimensions = (max(1, round(width * scale)), max(1, round(height * scale)))
+        gray = cv2.resize(gray, dimensions, interpolation=interpolation)
+        steps.append("resize_linear" if scale > 1 else "resize_area")
+    if config.ocr_clahe:
+        gray = cv2.createCLAHE(clipLimit=config.clahe_clip_limit, tileGridSize=config.clahe_tile_grid).apply(gray)
+        steps.append("gentle_clahe")
+    while True:
+        success, encoded = cv2.imencode(".png", gray, [cv2.IMWRITE_PNG_COMPRESSION, config.png_compression])
+        if not success:
+            raise ValueError("Plate image could not be encoded")
+        if len(encoded) <= config.max_upload_bytes:
+            break
+        encoded_height, encoded_width = gray.shape
+        if min(encoded_height, encoded_width) <= 1:
+            raise ValueError("Plate image could not be prepared within the OCR upload limit")
+        upload_scale = min(config.upload_resize_factor, config.upload_resize_factor * (config.max_upload_bytes / len(encoded)) ** 0.5)
+        gray = cv2.resize(gray, (max(1, int(encoded_width * upload_scale)), max(1, int(encoded_height * upload_scale))), interpolation=cv2.INTER_AREA)
+        if "resize_for_upload" not in steps:
+            steps.append("resize_for_upload")
+    quality: PlateQuality = {
+        "quality_status": quality_status, "original_width": width, "original_height": height,
+        "laplacian_variance": blur_score, "bright_clipping_ratio": clipping_ratio, "applied_steps": steps,
+    }
+    return gray, quality, encoded.tobytes()
 
 
-def preprocess_plate(image: np.ndarray) -> bytes:
-    enhanced = enhance_plate(image)
-    success, encoded = cv2.imencode(".png", enhanced, [cv2.IMWRITE_PNG_COMPRESSION, 3])
-    if not success or len(encoded) > 1_000_000:
-        raise ValueError("Plate image could not be prepared within the OCR upload limit")
-    return encoded.tobytes()
+def plate_preview(image: np.ndarray, config: PlatePreprocessConfig = DEFAULT_PLATE_PREPROCESS_CONFIG) -> np.ndarray:
+    if not config.preview_clahe:
+        return image.copy()
+    return cv2.createCLAHE(clipLimit=config.clahe_clip_limit, tileGridSize=config.clahe_tile_grid).apply(image)
+
+
+def enhance_plate(image: np.ndarray, config: PlatePreprocessConfig = DEFAULT_PLATE_PREPROCESS_CONFIG) -> np.ndarray:
+    ocr_image, _, _ = prepare_plate_for_ocr(image, config)
+    return plate_preview(ocr_image, config)
+
+
+def preprocess_plate(image: np.ndarray, config: PlatePreprocessConfig = DEFAULT_PLATE_PREPROCESS_CONFIG) -> bytes:
+    _, _, encoded = prepare_plate_for_ocr(image, config)
+    return encoded
 
 
 def read_plate(image: np.ndarray, api_key: str, budget: RequestBudget) -> str:
@@ -200,7 +351,8 @@ def write_jpeg(path: Path, image: np.ndarray):
 
 
 def save_event(output_dir: Path, frame: np.ndarray, subject: dict, predictions: list[dict], plate: dict | None,
-               flags: list[str], rider_count: int, frame_number: int, fps: float, plate_text: str, ocr_status: str):
+               flags: list[str], rider_count: int, frame_number: int, fps: float, plate_text: str, ocr_status: str,
+               plate_source: str | None = None):
     event_id = uuid4().hex
     event_dir = output_dir / event_id
     event_dir.mkdir(parents=True, exist_ok=False)
@@ -209,44 +361,48 @@ def save_event(output_dir: Path, frame: np.ndarray, subject: dict, predictions: 
     write_jpeg(event_dir / "original.jpg", frame[top:bottom, left:right])
     write_jpeg(event_dir / "annotated.jpg", draw_detections(frame, predictions))
     plate_image_available = False
+    plate_quality = None
     if plate is not None:
-        left, top, right, bottom = box(plate, width, height)
-        if right > left and bottom > top:
-            plate_crop = frame[top:bottom, left:right]
-            if plate_crop.size:
-                write_jpeg(event_dir / "plate.jpg", plate_crop)
-                write_jpeg(event_dir / "plate_enhanced.jpg", enhance_plate(plate_crop))
-                plate_image_available = True
+        original_plate = plate_crop(frame, plate)
+        if original_plate.size:
+            ocr_image, plate_quality, _ = prepare_plate_for_ocr(original_plate)
+            write_jpeg(event_dir / "plate.jpg", original_plate)
+            write_jpeg(event_dir / "plate_enhanced.jpg", plate_preview(ocr_image))
+            plate_image_available = True
     metadata = {
         "id": event_id, "frame": frame_number, "video_time_seconds": frame_number / fps if fps > 0 else None,
         "violations": flags, "direction": "uncertain", "rider_count_estimate": rider_count,
         "plate_text": plate_text, "ocr_status": ocr_status, "review_status": "unreviewed",
+        "plate_source": plate_source,
+        "plate_quality": plate_quality,
         "plate_image_available": plate_image_available, "plate_enhanced_available": plate_image_available,
-        "models": {"rider_helmet_plate": RIDER_HELMET_PLATE_MODEL}, "detections": predictions,
+        "models": {"motorcycle": MOTORCYCLE_MODEL, "rider_helmet_plate": RIDER_HELMET_PLATE_MODEL}, "detections": predictions,
         "created_at": datetime.now().astimezone().isoformat(),
     }
     (event_dir / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     emit("EVENT", {"id": event_id, "violations": flags})
 
 
-def analyze_video(video_path: str, frame_count: int, budget: RequestBudget, output_dir: str | None = None):
+def analyze_video(video_path: str, frame_count: int, budget: RequestBudget, output_dir: str | None = None,
+                  frame_interval_seconds: float = 2.0):
     capture = cv2.VideoCapture(video_path)
     if not capture.isOpened():
         raise ValueError("Unable to open the input video")
     try:
         total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
         fps = capture.get(cv2.CAP_PROP_FPS)
-        frame_indices = sample_frame_indices(total_frames, frame_count)
+        frame_indices = sample_frame_indices(total_frames, frame_count, fps, frame_interval_seconds)
         load_dotenv()
         roboflow_key = os.environ.get("ROBOFLOW_API_KEY")
         ocr_key = os.environ.get("OCR_SPACE_API")
         if not roboflow_key:
             raise ValueError("Roboflow API configuration is missing")
-        rider_client = create_client(roboflow_key, 0.4, 0.4)
+        rider_client = create_client(roboflow_key, PLATE_CONFIDENCE, 0.4)
         destination = Path(output_dir) if output_dir else Path("Violations") / datetime.now().strftime("%d-%m-%Y") / uuid4().hex
         destination.mkdir(parents=True, exist_ok=True)
         processed = 0
         for frame_number in frame_indices:
+            emit("PROGRESS", {"processed": processed, "total": len(frame_indices), "requests": budget.counts, "stage": "detecting_vehicles"})
             capture.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
             success, original = capture.read()
             if not success:
@@ -254,60 +410,68 @@ def analyze_video(video_path: str, frame_count: int, budget: RequestBudget, outp
             height, width = original.shape[:2]
             scale = min(1.0, 1280 / max(width, height))
             frame = cv2.resize(original, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else original
-            predictions = rider_client.infer(frame, model_id=RIDER_HELMET_PLATE_MODEL)["predictions"]
-            classes = [(item, normalized_class(item)) for item in predictions]
-            riders = [item for item, name in classes if name in {"rider", "motorcyclist"}]
-            without_helmet = [item for item, name in classes if name in {"without_helmet", "no_helmet", "nohelmet"}]
-            with_helmet = [item for item, name in classes if name in {"with_helmet", "helmet", "withhelmet"}]
-            plates = [item for item, name in classes if name in {"number_plate", "platenumber", "license_plate", "licence_plate"}]
-            helmet_statuses = [*without_helmet, *with_helmet]
-            helmet_groups = associate_objects(riders, helmet_statuses)
-            incidents = []
-            if riders:
-                for index, rider in enumerate(riders):
-                    status = max(helmet_groups[index], key=lambda item: item.get("confidence", 0), default=None)
-                    if status is None:
-                        status = nearest_detection(rider, helmet_statuses, maximum_gap=0.35)
-                    if status is not None and normalized_class(status) in {"without_helmet", "no_helmet", "nohelmet"}:
-                        incidents.append((rider, status))
-            else:
-                incidents.extend((item, item) for item in without_helmet)
+            full_predictions = filter_predictions(rider_client.infer(frame, model_id=MOTORCYCLE_MODEL)["predictions"])
+            original_predictions = [crop_prediction_to_frame(item, 0, 0, width / frame.shape[1], height / frame.shape[0]) for item in full_predictions]
+            motorcycles = [item for item in original_predictions if normalized_class(item) in {"motorcyclist", "motorcycle", "bike"}]
+            full_plates = [item for item in original_predictions if normalized_class(item) in PLATE_CLASSES]
+            full_plate_groups = associate_plates(motorcycles, full_plates)
 
-            for rider, status in incidents:
-                best_plate = nearest_detection(rider, plates)
+            for index, motorcycle in enumerate(motorcycles):
+                emit("PROGRESS", {"processed": processed, "total": len(frame_indices), "requests": budget.counts, "stage": "analyzing_motorcycle", "current_bike": index + 1, "total_bikes": len(motorcycles)})
+                left, top, right, bottom = box(motorcycle, width, height)
+                if right <= left or bottom <= top:
+                    continue
+                padding_x = round((right - left) * 0.1)
+                padding_y = round((bottom - top) * 0.1)
+                crop_left, crop_top = max(0, left - padding_x), max(0, top - padding_y)
+                crop_right, crop_bottom = min(width, right + padding_x), min(height, bottom + padding_y)
+                crop = original[crop_top:crop_bottom, crop_left:crop_right]
+                crop_scale = min(1.0, 1280 / max(crop.shape[:2]))
+                crop_input = cv2.resize(crop, None, fx=crop_scale, fy=crop_scale, interpolation=cv2.INTER_AREA) if crop_scale < 1 else crop
+                crop_predictions = filter_predictions(rider_client.infer(crop_input, model_id=RIDER_HELMET_PLATE_MODEL)["predictions"])
+                mapped = [crop_prediction_to_frame(item, crop_left, crop_top, crop.shape[1] / crop_input.shape[1], crop.shape[0] / crop_input.shape[0]) for item in crop_predictions]
+                owned = [item for group_index, group in enumerate(associate_objects(motorcycles, mapped)) if group_index == index for item in group]
+                statuses = [item for item in owned if normalized_class(item) in {"with_helmet", "without_helmet", "helmet", "withhelmet", "no_helmet", "nohelmet"}]
+                if not statuses:
+                    continue
+                flags, rider_count = classify_helmet_statuses(statuses)
+                if not flags:
+                    continue
+                crop_plates = [item for item in mapped if normalized_class(item) in PLATE_CLASSES]
+                crop_plate_group = associate_plates(motorcycles, crop_plates)[index]
+                plates = crop_plate_group or full_plate_groups[index]
+                best_plate = max(plates, key=lambda item: item.get("confidence", 0), default=None)
+                plate_source = ("bike_crop" if crop_plate_group else "full_frame") if best_plate is not None else None
                 plate_text, ocr_status = "", "not_detected"
                 if best_plate is not None:
-                    scaled_plate = {**best_plate, **{key: best_plate[key] / scale for key in ("x", "y", "width", "height")}}
-                    left, top, right, bottom = box(scaled_plate, width, height)
-                    original_plate = original[top:bottom, left:right]
+                    original_plate = plate_crop(original, best_plate)
                     ocr_status = "unavailable"
                     if original_plate.size and ocr_key and (budget.ocr_limit is None or budget.counts["ocr"] < budget.ocr_limit):
                         try:
+                            emit("PROGRESS", {"processed": processed, "total": len(frame_indices), "requests": budget.counts, "stage": "reading_plate", "current_bike": index + 1, "total_bikes": len(motorcycles)})
                             plate_text = read_plate(original_plate, ocr_key, budget)
                             ocr_status = "read" if plate_text else "unreadable"
                         except (requests.RequestException, ValueError, RequestLimitReached):
                             ocr_status = "failed"
-                original_predictions = [{**item, **{key: item[key] / scale for key in ("x", "y", "width", "height")}} for item in predictions]
-                original_rider = {**rider, **{key: rider[key] / scale for key in ("x", "y", "width", "height")}}
-                original_plate_prediction = ({**best_plate, **{key: best_plate[key] / scale for key in ("x", "y", "width", "height")}} if best_plate else None)
-                save_event(destination, original, original_rider, original_predictions, original_plate_prediction,
-                           ["possible_no_helmet"], 1, frame_number, fps, plate_text, ocr_status)
+                save_event(destination, original, motorcycle, [*original_predictions, *owned], best_plate,
+                           flags, rider_count, frame_number, fps, plate_text, ocr_status, plate_source)
             processed += 1
-            emit("PROGRESS", {"processed": processed, "total": len(frame_indices), "requests": budget.counts})
+            emit("PROGRESS", {"processed": processed, "total": len(frame_indices), "requests": budget.counts, "stage": "frame_complete"})
         return {"status": "completed", "processed": processed, "total": len(frame_indices), "requests": budget.counts}
     finally:
         capture.release()
 
 
 def main(video_path: str = "input.mp4", frame_count: int = 10, roboflow_limit: int = 100,
-        ocr_limit: int = 10, output_dir: str | None = None, unlimited_requests: bool = False):
+    ocr_limit: int = 10, output_dir: str | None = None, unlimited_requests: bool = False,
+    frame_interval_seconds: float = 2.0):
     budget = RequestBudget(None, None) if unlimited_requests else RequestBudget(roboflow_limit, ocr_limit)
     session = BudgetedSession(budget)
     sessions = inference_executors._REQUESTS_SESSION_LOCAL
     previous_session = getattr(sessions, "session", None)
     sessions.session = session
     try:
-        result = analyze_video(video_path, frame_count, budget, output_dir)
+        result = analyze_video(video_path, frame_count, budget, output_dir, frame_interval_seconds)
         emit("SUMMARY", result)
         return result
     except RequestLimitReached:
@@ -325,13 +489,14 @@ def cli():
     parser = argparse.ArgumentParser(description="Analyze a recorded traffic video")
     parser.add_argument("--video", default="input.mp4")
     parser.add_argument("--frames", type=int, default=10)
+    parser.add_argument("--frame-interval", type=float, default=2.0, help="Seconds between samples when --frames is 0")
     parser.add_argument("--roboflow-limit", type=int, default=100)
     parser.add_argument("--ocr-limit", type=int, default=10)
     parser.add_argument("--unlimited-requests", action="store_true")
     parser.add_argument("--output")
     args = parser.parse_args()
     try:
-        result = main(args.video, args.frames, args.roboflow_limit, args.ocr_limit, args.output, args.unlimited_requests)
+        result = main(args.video, args.frames, args.roboflow_limit, args.ocr_limit, args.output, args.unlimited_requests, args.frame_interval)
         return 2 if result["status"] == "partial" else 0
     except (ValueError, OSError, requests.RequestException):
         emit("ERROR", {"message": "Analysis failed. Check the video, configuration, and network connection."})

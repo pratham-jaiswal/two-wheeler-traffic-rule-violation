@@ -87,15 +87,14 @@
     .event-list { display: grid; align-content: start; max-height: 570px; overflow: auto; }
     .frame-group { border-bottom: 1px solid var(--line); }
     .frame-header { display: grid; grid-template-columns: minmax(0, 1fr) 92px; gap: 8px; align-items: center; padding: 6px; border: 1px solid transparent; border-radius: 4px; }
-    .frame-group.selected .frame-header { border-color: var(--accent); background: var(--accent-soft); }
+    .frame-group.selected .frame-header, .frame-header:hover, .frame-header:focus-within { border-color: var(--accent); background: var(--accent-soft); }
     .frame-toggle { display: grid; grid-template-columns: minmax(0, 1fr) 16px; grid-template-rows: auto auto; align-items: center; min-width: 0; min-height: 44px; padding: 6px 8px; border: 0; background: transparent; color: var(--ink); text-align: left; }
-    .frame-toggle:hover, .frame-group.expanded .frame-toggle { background: var(--accent-soft); }
     .frame-title, .frame-meta { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .frame-title { font-size: 12px; font-weight: 650; }
     .frame-meta { margin-top: 2px; color: var(--muted); font-size: 11px; }
     .frame-indicator { grid-column: 2; grid-row: 1 / 3; justify-self: center; color: var(--accent); font-size: 17px; font-weight: 700; }
     .frame-preview { width: 92px; height: 56px; padding: 2px; overflow: hidden; border: 1px solid var(--line); background: var(--surface); }
-    .frame-group.selected .frame-preview { border-color: var(--accent); }
+    .frame-group.selected .frame-preview, .frame-header:hover .frame-preview, .frame-header:focus-within .frame-preview { border-color: var(--accent); }
     .frame-preview img { display: block; width: 100%; height: 100%; object-fit: cover; }
     .frame-crops { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px; padding: 0 0 10px; }
     .frame-detection { min-width: 0; padding: 5px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); text-align: left; }
@@ -423,7 +422,7 @@
       const selected = event || frameEvent;
       byId('detail-title').textContent = event ? event.violations.map(title).join(', ') : 'Full-frame evidence';
       byId('detail-meta').textContent = event
-        ? `${time(event.video_time_seconds)} · OCR ${title(event.ocr_status)}`
+        ? `${time(event.video_time_seconds)}${event.models?.motorcycle && Number.isInteger(event.rider_count_estimate) ? ` · Estimated riders: ${event.rider_count_estimate}` : ''} · OCR ${title(event.ocr_status)}`
         : `${time(frameEvent.video_time_seconds)} · ${selectedFrameEvents.length} rider crop${selectedFrameEvents.length === 1 ? '' : 's'}`;
       if (showingFrame) {
         const frameImage = `/api/jobs/${state.job.id}/events/${frameEvent.id}/annotated.jpg`;
@@ -477,9 +476,14 @@
       const track = byId('progress-track');
       track.classList.toggle('indeterminate', !total && job.status === 'running');
       track.setAttribute('aria-valuenow', percent);
-      track.setAttribute('aria-valuetext', total ? `${percent}%` : 'Processing all frames');
+      track.setAttribute('aria-valuetext', total ? `${percent}%` : 'Preparing sampled frames');
       byId('progress-fill').style.width = `${percent}%`;
-      byId('progress-label').textContent = job.status === 'running' ? 'Processing' : title(job.status);
+      const stages = { detecting_vehicles: 'Detecting two-wheelers', analyzing_motorcycle: 'Analyzing two-wheeler', reading_plate: 'Reading plate', frame_complete: 'Frame analyzed' };
+      const stage = stages[progress.stage] || 'Starting analysis';
+      const bikeCount = progress.current_bike && progress.total_bikes ? ` (${progress.current_bike}/${progress.total_bikes})` : '';
+      byId('progress-label').textContent = job.status === 'running'
+        ? `${total ? `${percent}% · ` : ''}${stage}${bikeCount}`
+        : title(job.status);
       byId('frame-count').textContent = total ? `${processed} of ${total} frames` : `${processed} frames processed`;
       byId('request-count').textContent = `Roboflow ${progress.requests?.roboflow || 0} · OCR ${progress.requests?.ocr || 0}`;
       byId('job-message').textContent = job.message || '';

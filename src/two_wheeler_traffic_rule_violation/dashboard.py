@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import csv
 import io
+import math
 import os
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime
 from dotenv import load_dotenv
 from http import HTTPStatus
@@ -21,6 +23,7 @@ RUNS = ROOT / "Violations" / "runs"
 ASSET = Path(__file__).with_name("dashboard.html")
 LOCK = threading.RLock()
 PROCESSES: dict[str, subprocess.Popen] = {}
+FAILED_JOBS: dict[str, dict] = {}
 
 
 def identifier(value: str) -> str:
@@ -55,22 +58,28 @@ def processing_settings() -> dict:
     except ValueError as error:
         raise RuntimeError("Invalid TRAFFIC_PROCESSING_MODE; use 0, 1, or 2") from error
     if mode == 0:
-        return {"mode": mode, "frames": 0, "roboflow_limit": None, "ocr_limit": None}
+        try:
+            interval = float(os.environ.get("TRAFFIC_FRAME_INTERVAL_SECONDS", "2"))
+        except ValueError as error:
+            raise RuntimeError("Invalid TRAFFIC_FRAME_INTERVAL_SECONDS; use a positive number") from error
+        if not math.isfinite(interval) or interval <= 0:
+            raise RuntimeError("Invalid TRAFFIC_FRAME_INTERVAL_SECONDS; use a positive finite number")
+        return {"mode": mode, "frames": 0, "frame_interval_seconds": interval, "roboflow_limit": None, "ocr_limit": None}
     if mode not in {1, 2}:
         raise RuntimeError("Invalid TRAFFIC_PROCESSING_MODE; use 0, 1, or 2")
 
     values = {"mode": mode}
-    for name, default, minimum, maximum in (
-        ("TRAFFIC_FRAME_COUNT", 1 if mode == 1 else 10, 1, 5 if mode == 1 else 10000),
-        ("TRAFFIC_ROBOFLOW_LIMIT", 2 if mode == 1 else 100, 1, 5 if mode == 1 else 10000),
-        ("TRAFFIC_OCR_LIMIT", 1 if mode == 1 else 10, 0, 5 if mode == 1 else 500),
+    for name, default, minimum in (
+        ("TRAFFIC_FRAME_COUNT", 1 if mode == 1 else 10, 1),
+        ("TRAFFIC_ROBOFLOW_LIMIT", 2 if mode == 1 else 100, 1),
+        ("TRAFFIC_OCR_LIMIT", 1 if mode == 1 else 10, 0),
     ):
         try:
             value = int(os.environ.get(name, str(default)))
         except ValueError as error:
             raise RuntimeError(f"Invalid {name}; use a whole number") from error
-        if not minimum <= value <= maximum:
-            raise RuntimeError(f"Invalid {name}; value must be between {minimum} and {maximum}")
+        if value < minimum:
+            raise RuntimeError(f"Invalid {name}; value must be at least {minimum}")
         key = {"TRAFFIC_FRAME_COUNT": "frames", "TRAFFIC_ROBOFLOW_LIMIT": "roboflow_limit", "TRAFFIC_OCR_LIMIT": "ocr_limit"}[name]
         values[key] = value
     return values
@@ -89,13 +98,33 @@ def read_json(path: Path) -> dict:
 
 
 def write_json(path: Path, value: dict):
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, indent=2), encoding="utf-8")
-    temporary.replace(path)
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    created = False
+    try:
+        with temporary.open("x", encoding="utf-8") as file:
+            created = True
+            json.dump(value, file, indent=2)
+        for attempt in range(5):
+            try:
+                temporary.replace(path)
+                break
+            except PermissionError as error:
+                if getattr(error, "winerror", None) not in {5, 32, 33} or attempt == 4:
+                    raise
+                time.sleep(0.05 * (2 ** attempt))
+    finally:
+        if created:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def load_job(job_id: str) -> dict:
     job = read_json(run_dir(job_id) / "job.json")
+    failure = FAILED_JOBS.get(job_id)
+    if failure:
+        job = {**job, **failure}
     if not job:
         raise FileNotFoundError
     if job.get("status") == "running" and job_id not in PROCESSES:
@@ -145,6 +174,7 @@ def list_jobs() -> list[dict]:
 
 def run_job(job_id: str, process: subprocess.Popen):
     summary = None
+    job = None
     try:
         for line in process.stdout:
             kind, _, payload = line.partition(" ")
@@ -170,6 +200,20 @@ def run_job(job_id: str, process: subprocess.Popen):
                 if summary and "requests" in summary:
                     job.setdefault("progress", {})["requests"] = summary["requests"]
             write_json(run_dir(job_id) / "job.json", job)
+    except OSError:
+        with LOCK:
+            failed_job = job or read_json(run_dir(job_id) / "job.json") or {
+                "id": job_id, "video": "Unknown video", "created_at": datetime.now().astimezone().isoformat(),
+                "settings": {"frames": 0},
+            }
+            FAILED_JOBS[job_id] = {**failed_job, "status": "failed", "message": "Unable to save job metadata. Check folder permissions and file locks."}
+        try:
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
     finally:
         if process.stdout:
             process.stdout.close()
@@ -194,7 +238,7 @@ def start_job(data: dict) -> dict:
         command = [sys.executable, "-m", "two_wheeler_traffic_rule_violation.pipeline", "--video", str(path),
                    "--frames", str(values["frames"]), "--output", str(directory / "events")]
         if mode == 0:
-            command.append("--unlimited-requests")
+            command.extend(["--unlimited-requests", "--frame-interval", str(values["frame_interval_seconds"])])
         else:
             command.extend(["--roboflow-limit", str(values["roboflow_limit"]), "--ocr-limit", str(values["ocr_limit"])])
         try:
