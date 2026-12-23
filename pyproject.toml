@@ -1,0 +1,26 @@
+[project]
+name = "two-wheeler-traffic-rule-violation"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "pratham-jaiswal", email = "prathamj0502@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "inference-sdk>=1.11.0",
+    "opencv-python>=4.13.0.92",
+    "pillow>=13.0.0",
+    "python-decouple>=3.8",
+    "python-dotenv>=1.2.4",
+    "requests>=2.34.2",
+    "super-image>=0.2.0",
+    "tqdm>=4.70.2",
+]
+
+[project.scripts]
+two-wheeler-traffic-rule-violation = "two_wheeler_traffic_rule_violation:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"

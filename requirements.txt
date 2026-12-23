@@ -1,7 +1,0 @@
-Pillow
-opencv-python
-inference-sdk
-requests
-tqdm
-python-decouple
-super-image

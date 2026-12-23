@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+
+# Local environment and editor settings
+.venv/
+.env
+.env.*
+!.env.example
+.vscode/
+.ipynb_checkpoints/
+
+# Local datasets, models, and generated outputs
+Documents/
+Helmet Detection Dataset/
+models/
+videos/
+Violations/
+yolov5/
+err
+new
+output
+
+# Media and generated binaries
+*.mp4
+*.iss
+*.jpg
+*.mp3
+*.png
+*.exe
+*.spec
+*.pt
